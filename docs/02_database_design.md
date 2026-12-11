@@ -1064,5 +1064,5 @@ INSERT INTO system_settings (key, value_json, description) VALUES
 ('agent_max_steps',                    '12',                                      'AI Agent 단일 실행 최대 도구 호출 스텝 수'),
 ('new_customer_default_payment_terms', '"30% Advance, 70% Prior to Shipment"',    '신규 거래처 기본 결제 조건'),
 ('supplier_comparison_policy',         '"TOTAL_COST_ASC_THEN_LEAD_TIME_ASC"',     '공급업체 견적 비교 정렬 정책 (총액 최저 -> 납기 최단)'),
-('gemini_model',                       '"gemini-2.5-flash"',                      '기본 Gemini LLM 모델 식별자');
+('gemini_model',                       '"gemini-3.5-flash-lite"',                 '기본 Gemini LLM 모델 식별자');
 ```

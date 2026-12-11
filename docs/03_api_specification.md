@@ -843,7 +843,7 @@ TradeFlow AI는 **AI 추론**, **결정론적 비즈니스 로직**, **인증된
   "agent_max_steps": 12,
   "new_customer_default_payment_terms": "30% Advance, 70% Prior to Shipment",
   "supplier_comparison_policy": "LOWEST_TOTAL_THEN_SHORTEST_LEAD_TIME",
-  "gemini_model": "gemini-2.5-flash"
+  "gemini_model": "gemini-3.5-flash-lite"
 }
 ```
 
