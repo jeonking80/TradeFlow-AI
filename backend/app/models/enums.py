@@ -1,0 +1,209 @@
+"""Canonical Python enums and constants matching TradeFlow AI PostgreSQL schema."""
+
+from enum import StrEnum
+
+
+class UserRole(StrEnum):
+    STAFF = "STAFF"
+    MANAGER = "MANAGER"
+
+
+class CaseStatus(StrEnum):
+    RECEIVED = "RECEIVED"
+    NEEDS_CLARIFICATION = "NEEDS_CLARIFICATION"
+    WAITING_SUPPLIER_QUOTES = "WAITING_SUPPLIER_QUOTES"
+    QUOTATION_PENDING_APPROVAL = "QUOTATION_PENDING_APPROVAL"
+    APPROVED = "APPROVED"
+    ORDERED = "ORDERED"
+    INVOICED = "INVOICED"
+    CANCELLED = "CANCELLED"
+
+
+class DocumentType(StrEnum):
+    CUSTOMER_RFQ = "CUSTOMER_RFQ"
+    SUPPLIER_QUOTE = "SUPPLIER_QUOTE"
+    KNOWLEDGE_DOC = "KNOWLEDGE_DOC"
+
+
+class TradeDocType(StrEnum):
+    SRFQ = "SRFQ"
+    QUOTATION = "QUOTATION"
+    PO = "PO"
+    COMMERCIAL_INVOICE = "COMMERCIAL_INVOICE"
+
+
+class CustomerStatus(StrEnum):
+    DRAFT = "DRAFT"
+    ACTIVE = "ACTIVE"
+    INACTIVE = "INACTIVE"
+
+
+class SelectionMode(StrEnum):
+    SINGLE = "SINGLE"
+    SPLIT = "SPLIT"
+
+
+class FulfillmentSource(StrEnum):
+    PENDING = "PENDING"
+    INVENTORY = "INVENTORY"
+    PROCUREMENT = "PROCUREMENT"
+
+
+class ExtractionMethod(StrEnum):
+    PYMUPDF = "PYMUPDF"
+    TESSERACT_OCR = "TESSERACT_OCR"
+    OPENPYXL = "OPENPYXL"
+    PLAIN_TEXT = "PLAIN_TEXT"
+
+
+class ReviewStatus(StrEnum):
+    PENDING_REVIEW = "PENDING_REVIEW"
+    CONFIRMED = "CONFIRMED"
+
+
+class SupplierRfqStatus(StrEnum):
+    DRAFT = "DRAFT"
+    SENT_CONFIRMED = "SENT_CONFIRMED"
+    QUOTED = "QUOTED"
+    OVERDUE = "OVERDUE"
+    CANCELLED = "CANCELLED"
+
+
+class QuotationStatus(StrEnum):
+    DRAFT = "DRAFT"
+    PENDING_APPROVAL = "PENDING_APPROVAL"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+    SUPERSEDED = "SUPERSEDED"
+
+
+class PurchaseOrderStatus(StrEnum):
+    CREATED = "CREATED"
+    ERP_SYNC_PENDING = "ERP_SYNC_PENDING"
+    ERP_SYNCED = "ERP_SYNCED"
+    ERP_SYNC_FAILED = "ERP_SYNC_FAILED"
+    CANCELLED = "CANCELLED"
+
+
+class InvoiceStatus(StrEnum):
+    ISSUED = "ISSUED"
+    VOID = "VOID"
+
+
+class AgentTriggerSource(StrEnum):
+    USER_CHAT = "USER_CHAT"
+    DOCUMENT_UPLOAD = "DOCUMENT_UPLOAD"
+    CLARIFICATION_RESUME = "CLARIFICATION_RESUME"
+    SUPPLIER_QUOTE_UPLOAD = "SUPPLIER_QUOTE_UPLOAD"
+    FOLDER_AUTOMATION = "FOLDER_AUTOMATION"
+
+
+class AgentRunStatus(StrEnum):
+    RUNNING = "RUNNING"
+    PAUSED = "PAUSED"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+
+
+class AgentStopReason(StrEnum):
+    NEEDS_CLARIFICATION = "NEEDS_CLARIFICATION"
+    WAITING_SUPPLIER_QUOTES = "WAITING_SUPPLIER_QUOTES"
+    QUOTATION_PENDING_APPROVAL = "QUOTATION_PENDING_APPROVAL"
+    MAX_STEPS_REACHED = "MAX_STEPS_REACHED"
+    COMPLETED = "COMPLETED"
+    ERROR = "ERROR"
+
+
+class ToolCallStatus(StrEnum):
+    SUCCESS = "SUCCESS"
+    FAILED = "FAILED"
+    BLOCKED = "BLOCKED"
+
+
+class ClarificationType(StrEnum):
+    NEW_CUSTOMER = "NEW_CUSTOMER"
+    PRODUCT_MISMATCH = "PRODUCT_MISMATCH"
+    UNREGISTERED_PRICE_OR_SUPPLIER = "UNREGISTERED_PRICE_OR_SUPPLIER"
+    ORIGIN_MISMATCH = "ORIGIN_MISMATCH"
+    INCOTERMS_SURCHARGE = "INCOTERMS_SURCHARGE"
+    OCR_UNCERTAIN = "OCR_UNCERTAIN"
+    SUPPLIER_QUOTE_OVERDUE = "SUPPLIER_QUOTE_OVERDUE"
+    OTHER = "OTHER"
+
+
+class ClarificationStatus(StrEnum):
+    PENDING = "PENDING"
+    RESOLVED = "RESOLVED"
+    DISMISSED = "DISMISSED"
+
+
+class EmailDraftType(StrEnum):
+    SUPPLIER_RFQ = "SUPPLIER_RFQ"
+    SUPPLIER_REMINDER = "SUPPLIER_REMINDER"
+    CUSTOMER_QUOTATION_REPLY = "CUSTOMER_QUOTATION_REPLY"
+    CLARIFICATION_REQUEST = "CLARIFICATION_REQUEST"
+
+
+class KnowledgeCategory(StrEnum):
+    SALES_POLICY = "SALES_POLICY"
+    QUOTATION_GUIDE = "QUOTATION_GUIDE"
+    PRODUCT_CATALOG = "PRODUCT_CATALOG"
+    CUSTOMER_GUIDE = "CUSTOMER_GUIDE"
+    TRADE_MANUAL = "TRADE_MANUAL"
+    OTHER = "OTHER"
+
+
+class KnowledgeIndexStatus(StrEnum):
+    PENDING = "PENDING"
+    INDEXED = "INDEXED"
+    FAILED = "FAILED"
+
+
+class ErpSyncType(StrEnum):
+    PRODUCTS_SYNC = "PRODUCTS_SYNC"
+    SUPPLIERS_SYNC = "SUPPLIERS_SYNC"
+    INVENTORY_CHECK = "INVENTORY_CHECK"
+    PO_REGISTER = "PO_REGISTER"
+    PRICE_HISTORY_UPDATE = "PRICE_HISTORY_UPDATE"
+
+
+class ErpSyncDirection(StrEnum):
+    PULL = "PULL"
+    PUSH = "PUSH"
+
+
+class ErpSyncStatus(StrEnum):
+    SUCCESS = "SUCCESS"
+    FAILED = "FAILED"
+    RETRYING = "RETRYING"
+
+
+class AutomationJobType(StrEnum):
+    WATCH_CUSTOMER_RFQ = "WATCH_CUSTOMER_RFQ"
+    WATCH_SUPPLIER_QUOTE = "WATCH_SUPPLIER_QUOTE"
+    ERP_SCHEDULED_SYNC = "ERP_SCHEDULED_SYNC"
+    PLAYWRIGHT_ERP_CHECK = "PLAYWRIGHT_ERP_CHECK"
+
+
+class AutomationJobStatus(StrEnum):
+    QUEUED = "QUEUED"
+    RUNNING = "RUNNING"
+    SUCCEEDED = "SUCCEEDED"
+    SKIPPED_DUPLICATE = "SKIPPED_DUPLICATE"
+    FAILED = "FAILED"
+
+
+ALLOWED_AGENT_TOOLS: tuple[str, ...] = (
+    "analyze_document",
+    "search_customer",
+    "create_customer_draft",
+    "search_product",
+    "check_inventory",
+    "request_supplier_quote",
+    "compare_supplier_quotes",
+    "calculate_price",
+    "create_quotation",
+    "search_knowledge",
+    "ask_user",
+    "draft_email",
+)

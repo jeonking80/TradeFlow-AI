@@ -1,0 +1,132 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: tradeflow-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-tradeflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tradeflow_dev_pw}
+      POSTGRES_DB: tradeflow
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tradeflow} -d tradeflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 10s
+    networks:
+      - tradeflow_net
+
+  mock-erp:
+    build:
+      context: ./mock-erp
+      dockerfile: Dockerfile
+    container_name: tradeflow-mock-erp
+    restart: unless-stopped
+    environment:
+      MOCK_ERP_DB_URL: ${MOCK_ERP_DB_URL:-postgresql+psycopg://${POSTGRES_USER:-tradeflow}:${POSTGRES_PASSWORD:-tradeflow_dev_pw}@db:5432/mock_erp}
+      ERP_API_KEY: ${ERP_API_KEY:-dev-mock-erp-api-key}
+      ERP_SIMULATION_ENABLED: ${ERP_SIMULATION_ENABLED:-true}
+    ports:
+      - "8001:8001"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/erp/v1/health', timeout=3)"
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - tradeflow_net
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: tradeflow-backend
+    restart: unless-stopped
+    environment:
+      TRADEFLOW_DB_URL: ${TRADEFLOW_DB_URL:-postgresql+psycopg://${POSTGRES_USER:-tradeflow}:${POSTGRES_PASSWORD:-tradeflow_dev_pw}@db:5432/tradeflow}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-tradeflow-local-dev-jwt-secret-key-32bytes}
+      JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-480}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
+      GEMINI_EMBEDDING_MODEL: ${GEMINI_EMBEDDING_MODEL:-gemini-embedding-001}
+      GEMINI_EMBEDDING_DIM: ${GEMINI_EMBEDDING_DIM:-768}
+      ERP_BASE_URL: ${ERP_BASE_URL:-http://mock-erp:8001}
+      ERP_API_KEY: ${ERP_API_KEY:-dev-mock-erp-api-key}
+      ERP_SIMULATION_ENABLED: ${ERP_SIMULATION_ENABLED:-true}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+    ports:
+      - "8000:8000"
+    volumes:
+      - uploads:/app/storage
+    depends_on:
+      db:
+        condition: service_healthy
+      mock-erp:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)"
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - tradeflow_net
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8000}
+    container_name: tradeflow-frontend
+    restart: unless-stopped
+    environment:
+      NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8000}
+    ports:
+      - "3000:3000"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/login').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - tradeflow_net
+
+volumes:
+  pgdata:
+  uploads:
+
+networks:
+  tradeflow_net:
+    driver: bridge
