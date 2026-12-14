@@ -1595,6 +1595,9 @@ def _tool_search_knowledge(
         }
         if not results:
             rag_output["message"] = INSUFFICIENT_EVIDENCE_ANSWER
+            if search_res.closest_document_title is not None:
+                rag_output["closest_document_title"] = search_res.closest_document_title
+                rag_output["closest_document_name"] = search_res.closest_document_name
         return ToolExecutionOutcome(output=rag_output)
 
     # 2) Lexical fallback over knowledge_chunks (used only when no embedding driver / API key)

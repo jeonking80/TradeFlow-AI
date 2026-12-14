@@ -111,3 +111,6 @@ class KnowledgeQueryResponse(BaseModel):
     citations: list[KnowledgeCitation]
     applied_threshold: float
     top_similarity: float | None = None
+    closest_document_title: str | None = None
+    closest_document_name: str | None = None
+

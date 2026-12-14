@@ -56,7 +56,8 @@ export function KnowledgeUploadModal({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [title, setTitle] = useState("");
-  const [category, setCategory] = useState<KnowledgeCategory>("SALES_POLICY");
+  const [category, setCategory] = useState<KnowledgeCategory | "">("");
+  const [categoryTouched, setCategoryTouched] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -77,7 +78,8 @@ export function KnowledgeUploadModal({
     if (!isOpen) {
       setSelectedFile(null);
       setTitle("");
-      setCategory("SALES_POLICY");
+      setCategory("");
+      setCategoryTouched(false);
       setIsDragging(false);
       setErrorMessage(null);
       setErrorTone("error");
@@ -146,6 +148,12 @@ export function KnowledgeUploadModal({
     const validationErr = validatePdfFile(selectedFile);
     if (validationErr) {
       setErrorMessage(validationErr);
+      return;
+    }
+
+    if (!category) {
+      setCategoryTouched(true);
+      setErrorMessage("문서 분류를 선택해 주세요.");
       return;
     }
 
@@ -348,16 +356,38 @@ export function KnowledgeUploadModal({
             <select
               id="knowledge-doc-category"
               value={category}
+              required
               disabled={uploading}
-              onChange={(e) => setCategory(e.target.value as KnowledgeCategory)}
-              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/20 disabled:bg-slate-100 disabled:text-slate-500"
+              onBlur={() => setCategoryTouched(true)}
+              onChange={(e) => {
+                setCategory(e.target.value as KnowledgeCategory);
+                setCategoryTouched(true);
+                if (errorMessage === "문서 분류를 선택해 주세요.") {
+                  setErrorMessage(null);
+                }
+              }}
+              className={`w-full rounded-lg border bg-white px-3 py-2 text-sm focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/20 disabled:bg-slate-100 disabled:text-slate-500 ${
+                category === "" ? "text-slate-400" : "text-slate-900"
+              } ${
+                categoryTouched && !category
+                  ? "border-amber-400"
+                  : "border-slate-300"
+              }`}
             >
+              <option value="" disabled>
+                문서 분류를 선택하세요 (필수)
+              </option>
               {KNOWLEDGE_CATEGORIES.map((cat) => (
-                <option key={cat.value} value={cat.value}>
+                <option key={cat.value} value={cat.value} className="text-slate-900">
                   {cat.label}
                 </option>
               ))}
             </select>
+            {!category && (selectedFile !== null || categoryTouched) && (
+              <p className="mt-1.5 text-[11px] font-medium text-amber-700">
+                업로드하려면 문서 분류를 반드시 선택해 주세요.
+              </p>
+            )}
           </div>
 
           {/* Indexing Progress Indicator */}
@@ -387,7 +417,7 @@ export function KnowledgeUploadModal({
             </button>
             <button
               type="submit"
-              disabled={uploading || !selectedFile}
+              disabled={uploading || !selectedFile || !category}
               className="inline-flex items-center gap-1.5 rounded-lg bg-[#0f172a] px-4 py-2 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {uploading ? (

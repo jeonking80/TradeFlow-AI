@@ -1,15 +1,18 @@
-"""RAG internal knowledge ingestion, page-level chunking, pgvector search, and grounded QA.
+"""RAG internal knowledge ingestion, clause/page chunking, pgvector search, and grounded QA.
 
 Implements STEP 7 (`docs/01` Section 7.2, `docs/02` Section 20-21, `docs/03` Section 3.10):
-- Page-level PDF chunking via PyMuPDF (default 1 page = 1 chunk; splits with 100-token overlap
-  only when a single page exceeds 800 estimated tokens while preserving exact `page_number`).
+- Automatic repeated header/footer and boilerplate metadata stripping across multi-page PDFs.
+- Clause/section-level PDF chunking via PyMuPDF preserving exact 1-indexed `page_number` and
+  sequential per-page `chunk_index` (falls back to 1 page = 1 chunk when no clause boundaries
+  exist; splits any chunk exceeding 800 estimated tokens with 100-token overlap).
 - Streaming PDF upload validation (`.pdf` + `%PDF-` magic header + bounded 256 KiB read +
   single-pass SHA-256 deduplication -> `409 DUPLICATE_KNOWLEDGE_DOCUMENT`).
 - `gemini-embedding-2` (768d) embeddings with defensive L2 normalization and vector checks.
 - Native PostgreSQL `pgvector` HNSW cosine search (`1 - cosine_distance`) with exact Python
   cosine similarity fallback for SQLite unit tests.
 - Strict hallucination blocking: when 0 chunks meet `rag_similarity_threshold`, the LLM is
-  NEVER called and a canonical insufficient-evidence refusal is returned immediately.
+  NEVER called and a canonical insufficient-evidence refusal (with optional closest document
+  hint when candidates exist) is returned immediately.
 """
 
 from __future__ import annotations
@@ -58,7 +61,11 @@ logger = logging.getLogger(__name__)
 
 PAGE_CHUNK_MAX_TOKENS = 800
 PAGE_CHUNK_OVERLAP_TOKENS = 100
-DEFAULT_RAG_SIMILARITY_THRESHOLD = 0.67
+MIN_LEAD_IN_TOKENS = 30
+HEADER_SCAN_TOP_LINES = 4
+FOOTER_SCAN_BOTTOM_LINES = 3
+MAX_SECTION_HEADING_LENGTH = 160
+DEFAULT_RAG_SIMILARITY_THRESHOLD = 0.70
 DEFAULT_RAG_TOP_K = 5
 DEFAULT_EMBEDDING_BATCH_SIZE = 32
 DEFAULT_EMBEDDING_TIMEOUT_SECONDS = 30.0
@@ -98,6 +105,32 @@ _RAG_BOUNDARY_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Boilerplate header/footer patterns stripped regardless of page count
+_BOILERPLATE_HEADER_FOOTER_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^문서번호\s*:"),
+    re.compile(r"^시행일\s*:"),
+    re.compile(r"^\d+\s*/\s*\d+\s*페이지$"),
+    re.compile(r"^Page\s+\d+\s+(?:of|/)\s+\d+$", re.IGNORECASE),
+    re.compile(r"^TradeFlow Marine Parts Trading Co\.\s*[—\-]", re.IGNORECASE),
+)
+
+# Page-number normalization patterns for repeated header/footer detection across pages
+_PAGE_RATIO_RE = re.compile(r"\b\d+\s*/\s*\d+\b")
+_PAGE_OF_RE = re.compile(r"\b(Page\s+)\d+(\s+(?:of|/)\s+)\d+\b", re.IGNORECASE)
+_PAGE_DASH_NUM_RE = re.compile(r"^-\s*\d+\s*-$")
+_STANDALONE_PAGE_NUM_RE = re.compile(r"^\d+$")
+
+# Structural clause / section boundary patterns within a cleaned page
+_STRONG_CLAUSE_START_RE = re.compile(
+    r"^(?:제\s*\d+\s*조(?:의\s*\d+)?(?:\s*\(|\s|$)|\[품목|■|●|【)"
+)
+_NUMBERED_SECTION_START_RE = re.compile(r"^\d+\.\s+\S")
+_PRODUCT_ENTRY_START_RE = re.compile(r"^[A-Z]{2,3}-\d{3}\b")
+_PRODUCT_ENTRY_EXPLICIT_SEP_RE = re.compile(
+    r"^[A-Z]{2,3}-\d{3}(?:[A-Z0-9-]*)?\s*(?:—|--|–|:|\|)"
+)
+_CONTINUATION_TAIL_RE = re.compile(r"[,;(]$")
+
 VALID_KNOWLEDGE_CATEGORIES: frozenset[str] = frozenset(c.value for c in KnowledgeCategory)
 
 EmbeddingTaskType = Literal["RETRIEVAL_DOCUMENT", "RETRIEVAL_QUERY"]
@@ -110,12 +143,13 @@ EmbeddingTaskType = Literal["RETRIEVAL_DOCUMENT", "RETRIEVAL_QUERY"]
 
 @dataclass(frozen=True)
 class ExtractedPageChunk:
-    """One extracted page (or sub-page overflow) chunk from a knowledge PDF."""
+    """One extracted clause/section (or page/overflow) chunk from a knowledge PDF."""
 
     page_number: int
     chunk_index: int
     content: str
     token_count: int
+    section_heading: str | None = None
 
 
 @dataclass(frozen=True)
@@ -137,6 +171,8 @@ class KnowledgeSearchResult:
     matched_chunks: list[tuple[KnowledgeCitation, str]]
     applied_threshold: float
     top_similarity: float | None
+    closest_document_title: str | None = None
+    closest_document_name: str | None = None
 
 
 class EmbeddingDriver(Protocol):
@@ -307,6 +343,213 @@ def _normalize_page_text(raw_text: str) -> str:
     return "\n\n".join(paragraphs).strip()
 
 
+def _normalize_header_footer_line(line: str) -> str:
+    """Normalize variable page-number tokens inside candidate header/footer lines."""
+    norm = re.sub(r"[ \t]+", " ", line).strip()
+    norm = _PAGE_OF_RE.sub(r"\1<P>\2<P>", norm)
+    norm = _PAGE_RATIO_RE.sub("<P> / <P>", norm)
+    if _PAGE_DASH_NUM_RE.match(norm):
+        return "- <P> -"
+    if _STANDALONE_PAGE_NUM_RE.match(norm):
+        return "<P>"
+    return norm
+
+
+def _is_boilerplate_header_footer_line(line: str) -> bool:
+    """Return True if a line matches known non-substantive document header/footer boilerplate."""
+    return any(pattern.match(line) for pattern in _BOILERPLATE_HEADER_FOOTER_RES)
+
+
+def strip_page_headers_and_footers(pages: Sequence[str]) -> list[str]:
+    """Strip repeated multi-page headers/footers and boilerplate metadata lines per page.
+
+    Across multi-page PDFs (`len(pages) >= 2`), lines that repeat verbatim (or after normalizing
+    page numbers such as `1 / 3 페이지` -> `<P> / <P> 페이지`) within the top 4 non-empty lines
+    or bottom 3 non-empty lines across >= 2 pages are stripped from those edge bands. Boilerplate
+    metadata header/footer lines (`문서번호:`, `시행일:`, `N / M 페이지`, `Page N of M`,
+    `TradeFlow Marine Parts Trading Co. — ...`) are also stripped so embeddings focus purely on
+    substantive clause and catalog content.
+    """
+    if not pages:
+        return []
+
+    page_line_lists: list[list[str]] = []
+    non_empty_per_page: list[list[str]] = []
+    for raw_page in pages:
+        cleaned = _CONTROL_CHAR_RE.sub("", raw_page or "")
+        lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in cleaned.splitlines()]
+        page_line_lists.append(lines)
+        non_empty_per_page.append([ln for ln in lines if ln])
+
+    repeated_headers: set[str] = set()
+    repeated_footers: set[str] = set()
+    if len(pages) >= 2:
+        top_counts: dict[str, int] = {}
+        bottom_counts: dict[str, int] = {}
+        for non_empty in non_empty_per_page:
+            if not non_empty:
+                continue
+            top_seen = {
+                _normalize_header_footer_line(ln) for ln in non_empty[:HEADER_SCAN_TOP_LINES]
+            }
+            for key in top_seen:
+                top_counts[key] = top_counts.get(key, 0) + 1
+
+            bottom_seen = {
+                _normalize_header_footer_line(ln)
+                for ln in non_empty[-FOOTER_SCAN_BOTTOM_LINES:]
+            }
+            for key in bottom_seen:
+                bottom_counts[key] = bottom_counts.get(key, 0) + 1
+
+        repeated_headers = {key for key, cnt in top_counts.items() if cnt >= 2}
+        repeated_footers = {key for key, cnt in bottom_counts.items() if cnt >= 2}
+
+    cleaned_pages: list[str] = []
+    for lines, non_empty in zip(page_line_lists, non_empty_per_page, strict=True):
+        total_non_empty = len(non_empty)
+        kept_lines: list[str] = []
+        non_empty_idx = 0
+        for ln in lines:
+            if not ln:
+                kept_lines.append("")
+                continue
+
+            in_top_band = non_empty_idx < HEADER_SCAN_TOP_LINES
+            in_bottom_band = non_empty_idx >= max(0, total_non_empty - FOOTER_SCAN_BOTTOM_LINES)
+            norm = _normalize_header_footer_line(ln)
+            non_empty_idx += 1
+
+            if _is_boilerplate_header_footer_line(ln):
+                continue
+            if len(pages) >= 2 and in_top_band and norm in repeated_headers:
+                continue
+            if len(pages) >= 2 and in_bottom_band and norm in repeated_footers:
+                continue
+
+            kept_lines.append(ln)
+
+        cleaned_pages.append(_normalize_page_text("\n".join(kept_lines)))
+
+    return cleaned_pages
+
+
+def _is_clause_boundary_line(line: str, prev_non_empty_line: str | None) -> bool:
+    """Detect whether `line` begins a new semantic clause, section, or catalog product entry."""
+    if _STRONG_CLAUSE_START_RE.match(line):
+        return True
+
+    prev_is_continuation = bool(
+        prev_non_empty_line and _CONTINUATION_TAIL_RE.search(prev_non_empty_line.rstrip())
+    )
+    if prev_is_continuation:
+        return False
+
+    if _NUMBERED_SECTION_START_RE.match(line):
+        return True
+
+    if _PRODUCT_ENTRY_EXPLICIT_SEP_RE.match(line):
+        return True
+
+    if _PRODUCT_ENTRY_START_RE.match(line):
+        # Avoid splitting wrapped references like `SUP-002 (Sample Marine Supply...)` mid-clause
+        if prev_non_empty_line is None:
+            return True
+        prev_stripped = prev_non_empty_line.rstrip()
+        if prev_stripped.endswith((".", "!", "?", "。", "다")):
+            return True
+        if estimate_token_count(prev_stripped) < MIN_LEAD_IN_TOKENS:
+            return True
+
+    return False
+
+
+def _extract_section_heading(text: str) -> str | None:
+    """Return the trimmed first non-empty line of a clause/chunk for retrieval diagnostics."""
+    for ln in text.splitlines():
+        cleaned = ln.strip()
+        if cleaned:
+            if len(cleaned) <= MAX_SECTION_HEADING_LENGTH:
+                return cleaned
+            return cleaned[: MAX_SECTION_HEADING_LENGTH - 3].rstrip() + "..."
+    return None
+
+
+def _split_page_into_clauses(
+    page_text: str,
+    *,
+    min_lead_in_tokens: int = MIN_LEAD_IN_TOKENS,
+) -> list[tuple[str, str | None]]:
+    """Split a cleaned page into semantic clause/section blocks while avoiding orphan headings.
+
+    Merges tiny lead-in lines (< `min_lead_in_tokens`, e.g., chapter titles like `제1장 ...`)
+    with the following clause. When a page contains no structural clause boundaries, returns
+    the entire page as a single block (1 page = 1 chunk).
+    """
+    lines = page_text.splitlines()
+    raw_segments: list[list[str]] = []
+    current_lines: list[str] = []
+    boundary_count = 0
+    prev_non_empty: str | None = None
+
+    for ln in lines:
+        stripped = ln.strip()
+        if not stripped:
+            if current_lines:
+                current_lines.append("")
+            continue
+
+        if _is_clause_boundary_line(stripped, prev_non_empty):
+            boundary_count += 1
+            if current_lines:
+                raw_segments.append(current_lines)
+                current_lines = []
+            current_lines.append(stripped)
+        else:
+            current_lines.append(stripped)
+        prev_non_empty = stripped
+
+    if current_lines:
+        raw_segments.append(current_lines)
+
+    segment_texts = [_normalize_page_text("\n".join(seg)) for seg in raw_segments]
+    segment_texts = [seg for seg in segment_texts if seg]
+
+    if not segment_texts:
+        return []
+
+    if boundary_count == 0 or len(segment_texts) == 1:
+        single = segment_texts[0]
+        return [(single, _extract_section_heading(single))]
+
+    # Merge tiny lead-in segments (< min_lead_in_tokens) forward into the following clause
+    merged: list[str] = []
+    pending_lead_in: list[str] = []
+    for seg in segment_texts:
+        tok_count = estimate_token_count(seg)
+        if tok_count < min_lead_in_tokens and not merged:
+            pending_lead_in.append(seg)
+            continue
+        if pending_lead_in:
+            combined = "\n".join([*pending_lead_in, seg])
+            pending_lead_in = []
+            merged.append(combined)
+        elif tok_count < min_lead_in_tokens:
+            # Tiny intermediate/trailing fragment attaches to previous or next segment
+            pending_lead_in.append(seg)
+        else:
+            merged.append(seg)
+
+    if pending_lead_in:
+        leftover = "\n".join(pending_lead_in)
+        if merged:
+            merged[-1] = f"{merged[-1]}\n{leftover}"
+        else:
+            merged.append(leftover)
+
+    return [(seg, _extract_section_heading(seg)) for seg in merged]
+
+
 def _split_long_segment_by_tokens(
     segment: str,
     *,
@@ -416,11 +659,17 @@ def extract_pdf_page_chunks(
     max_tokens: int = PAGE_CHUNK_MAX_TOKENS,
     overlap_tokens: int = PAGE_CHUNK_OVERLAP_TOKENS,
 ) -> tuple[int, list[ExtractedPageChunk]]:
-    """Extract page-level chunks from PDF bytes using PyMuPDF.
+    """Extract cleaned clause/section-level chunks from PDF bytes preserving exact `page_number`.
 
-    Default: 1 page = 1 chunk (`chunk_index = 0`).
-    Splits along paragraph/sentence boundaries with `overlap_tokens` overlap ONLY when a
-    single page exceeds `max_tokens`, preserving exact 1-indexed `page_number`.
+    1. Extracts raw text per page via PyMuPDF and strips repeated multi-page headers/footers
+       and boilerplate metadata lines (`strip_page_headers_and_footers`).
+    2. Splits each cleaned page into semantic clause/section chunks whenever clear structural
+       boundaries exist (`제N조`, `[품목`, `■`, `●`, `【`, numbered section headers, product
+       entries), merging tiny lead-in lines (< 30 tokens) with the following clause.
+    3. Keeps 1 page = 1 chunk when a page has no clause/section headings.
+    4. Still splits any single chunk exceeding `max_tokens` (800) with `overlap_tokens` (100)
+       overlap, always preserving exact 1-indexed `page_number` and sequential per-page
+       `chunk_index` (0, 1, 2, ...).
     """
     if not pdf_bytes or not pdf_bytes.startswith(b"%PDF-"):
         raise AppError(
@@ -447,30 +696,37 @@ def extract_pdf_page_chunks(
                 status_code=422,
             )
 
-        extracted: list[ExtractedPageChunk] = []
-        for idx in range(page_count):
-            page_number = idx + 1
-            raw_text = pdf_doc.load_page(idx).get_text("text")
-            normalized = _normalize_page_text(raw_text)
-            if not normalized:
-                continue
+        raw_pages = [pdf_doc.load_page(idx).get_text("text") for idx in range(page_count)]
+    finally:
+        pdf_doc.close()
 
+    cleaned_pages = strip_page_headers_and_footers(raw_pages)
+
+    extracted: list[ExtractedPageChunk] = []
+    for idx, cleaned_text in enumerate(cleaned_pages):
+        page_number = idx + 1
+        if not cleaned_text:
+            continue
+
+        clauses = _split_page_into_clauses(cleaned_text)
+        page_chunk_index = 0
+        for clause_text, section_heading in clauses:
             sub_chunks = _split_page_text_with_overlap(
-                normalized,
+                clause_text,
                 max_tokens=max_tokens,
                 overlap_tokens=overlap_tokens,
             )
-            for chunk_index, (chunk_text, tok_count) in enumerate(sub_chunks):
+            for chunk_text, tok_count in sub_chunks:
                 extracted.append(
                     ExtractedPageChunk(
                         page_number=page_number,
-                        chunk_index=chunk_index,
+                        chunk_index=page_chunk_index,
                         content=chunk_text,
                         token_count=tok_count,
+                        section_heading=section_heading,
                     )
                 )
-    finally:
-        pdf_doc.close()
+                page_chunk_index += 1
 
     if not extracted:
         raise AppError(
@@ -865,7 +1121,7 @@ def index_knowledge_pdf_bytes(
     """
     cfg = settings or get_settings()
 
-    normalized_category = (category or KnowledgeCategory.OTHER.value).strip().upper()
+    normalized_category = category.strip().upper() if isinstance(category, str) else ""
     if normalized_category not in VALID_KNOWLEDGE_CATEGORIES:
         raise ValidationError(
             f"Invalid knowledge document category '{category}'.",
@@ -986,6 +1242,15 @@ def index_knowledge_pdf_bytes(
         db.flush()
 
         for chunk, vector in zip(extracted_chunks, normalized_vectors, strict=True):
+            chunk_metadata: dict[str, Any] = {
+                "document_title": resolved_title,
+                "document_name": clean_orig_name,
+                "category": normalized_category,
+                "page_number": chunk.page_number,
+                "chunk_index": chunk.chunk_index,
+            }
+            if chunk.section_heading:
+                chunk_metadata["section_heading"] = chunk.section_heading
             db.add(
                 KnowledgeChunk(
                     knowledge_document_id=knowledge_doc.id,
@@ -994,13 +1259,7 @@ def index_knowledge_pdf_bytes(
                     content=chunk.content,
                     token_count=chunk.token_count,
                     embedding=_encode_embedding_for_db(db, vector),
-                    metadata_json={
-                        "document_title": resolved_title,
-                        "document_name": clean_orig_name,
-                        "category": normalized_category,
-                        "page_number": chunk.page_number,
-                        "chunk_index": chunk.chunk_index,
-                    },
+                    metadata_json=chunk_metadata,
                 )
             )
 
@@ -1105,6 +1364,12 @@ def search_knowledge_chunks(
     top_similarity: float | None = (
         round(float(scored_candidates[0][0]), 4) if scored_candidates else None
     )
+    closest_document_title: str | None = (
+        scored_candidates[0][2].title if scored_candidates else None
+    )
+    closest_document_name: str | None = (
+        scored_candidates[0][2].original_filename if scored_candidates else None
+    )
 
     citations: list[KnowledgeCitation] = []
     matched_chunks: list[tuple[KnowledgeCitation, str]] = []
@@ -1129,6 +1394,8 @@ def search_knowledge_chunks(
         matched_chunks=matched_chunks,
         applied_threshold=round(float(applied_threshold), 4),
         top_similarity=top_similarity,
+        closest_document_title=closest_document_title,
+        closest_document_name=closest_document_name,
     )
 
 
@@ -1187,13 +1454,29 @@ def query_knowledge(
 
     # Hallucination guard: NEVER call the LLM when zero chunks meet similarity >= threshold.
     if not search_result.citations:
+        closest_title: str | None = None
+        closest_name: str | None = None
+        refusal_answer = INSUFFICIENT_EVIDENCE_ANSWER
+        if (
+            search_result.top_similarity is not None
+            and search_result.closest_document_title is not None
+        ):
+            closest_title = search_result.closest_document_title
+            closest_name = search_result.closest_document_name
+            refusal_answer = (
+                f"{INSUFFICIENT_EVIDENCE_ANSWER} "
+                f"(참고: 등록 문서 중 가장 유사한 문서는 '{closest_title}'이나 "
+                f"기준 유사도에 미달합니다.)"
+            )
         return KnowledgeQueryResponse(
             question=cleaned_question,
-            answer=INSUFFICIENT_EVIDENCE_ANSWER,
+            answer=refusal_answer,
             has_sufficient_evidence=False,
             citations=[],
             applied_threshold=search_result.applied_threshold,
             top_similarity=search_result.top_similarity,
+            closest_document_title=closest_title,
+            closest_document_name=closest_name,
         )
 
     active_answer_driver = _resolve_rag_answer_driver(rag_answer_driver, settings=cfg)

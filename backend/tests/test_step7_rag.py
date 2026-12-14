@@ -51,6 +51,7 @@ from app.services.rag_service import (
     extract_pdf_page_chunks,
     get_embedding_driver,
     get_rag_answer_driver,
+    strip_page_headers_and_footers,
     validate_and_normalize_embedding,
 )
 from tests.test_step6_agent import ScriptedAgentLlmDriver
@@ -340,8 +341,24 @@ def test_five_sample_knowledge_pdfs_exist_and_extract_clean_korean_text() -> Non
 
         page_count, chunks = extract_pdf_page_chunks(pdf_bytes)
         assert page_count == 3
-        assert len(chunks) == 3
-        assert [(c.page_number, c.chunk_index) for c in chunks] == [(1, 0), (2, 0), (3, 0)]
+        assert len(chunks) == 9
+        assert [(c.page_number, c.chunk_index) for c in chunks] == [
+            (1, 0),
+            (1, 1),
+            (1, 2),
+            (2, 0),
+            (2, 1),
+            (2, 2),
+            (3, 0),
+            (3, 1),
+            (3, 2),
+        ]
+        for chunk in chunks:
+            assert chunk.section_heading
+            assert "문서번호:" not in chunk.content
+            assert "시행일:" not in chunk.content
+            assert "TradeFlow Marine Parts Trading Co. —" not in chunk.content
+            assert not chunk.content.rstrip().endswith("페이지")
 
 
 def test_page_level_chunking_splits_oversized_page_with_overlap_keeping_page_number() -> None:
@@ -456,6 +473,25 @@ def test_knowledge_rbac_and_validation_and_duplicate_sha256(
     assert blank_pdf.status_code == 422
     assert blank_pdf.json()["code"] == "EMPTY_KNOWLEDGE_DOCUMENT"
 
+    # Invalid or blank category -> 422 VALIDATION_ERROR
+    bad_cat = client.post(
+        "/api/v1/knowledge/documents",
+        headers=_auth_header(manager_token),
+        files={"file": ("01_해외영업_업무규정.pdf", pdf_bytes, "application/pdf")},
+        data={"category": "UNKNOWN_CATEGORY"},
+    )
+    assert bad_cat.status_code == 422
+    assert bad_cat.json()["code"] == "VALIDATION_ERROR"
+
+    blank_cat = client.post(
+        "/api/v1/knowledge/documents",
+        headers=_auth_header(manager_token),
+        files={"file": ("01_해외영업_업무규정.pdf", pdf_bytes, "application/pdf")},
+        data={"category": "   "},
+    )
+    assert blank_cat.status_code == 422
+    assert blank_cat.json()["code"] == "VALIDATION_ERROR"
+
     # MANAGER valid upload -> 201 Created
     up = client.post(
         "/api/v1/knowledge/documents",
@@ -470,13 +506,23 @@ def test_knowledge_rbac_and_validation_and_duplicate_sha256(
     assert body["category"] == "SALES_POLICY"
     assert body["original_filename"] == "01_해외영업_업무규정.pdf"
     assert body["page_count"] == 3
-    assert body["chunk_count"] == 3
+    assert body["chunk_count"] == 9
     assert body["index_status"] == "INDEXED"
     assert len(body["file_sha256"]) == 64
     assert emb_driver.calls[-1]["task_type"] == "RETRIEVAL_DOCUMENT"
-    assert emb_driver.calls[-1]["count"] == 3
+    assert emb_driver.calls[-1]["count"] == 9
 
     doc_id = body["knowledge_doc_id"]
+    stored_chunks = list(
+        db_session.execute(
+            select(KnowledgeChunk).where(KnowledgeChunk.knowledge_document_id == doc_id)
+        ).scalars()
+    )
+    assert len(stored_chunks) == 9
+    assert all(
+        isinstance(ch.metadata_json, dict) and bool(ch.metadata_json.get("section_heading"))
+        for ch in stored_chunks
+    )
     stored_files = list((storage_dir / "knowledge").glob("*.pdf"))
     assert len(stored_files) == 1
 
@@ -589,7 +635,7 @@ def test_rag_query_grounded_citations_and_hallucination_blocking(
         )
         assert resp.status_code == 201, resp.text
 
-    # 1) Out-of-domain query -> has_sufficient_evidence=False, citations=[], LLM called 0 times!
+    # 1) Out-of-domain query -> has_sufficient_evidence=False, citations=[], closest hint, 0 LLM!
     ood = client.post(
         "/api/v1/knowledge/query",
         headers=_auth_header(staff_token),
@@ -599,10 +645,14 @@ def test_rag_query_grounded_citations_and_hallucination_blocking(
     ood_body = ood.json()
     assert ood_body["has_sufficient_evidence"] is False
     assert ood_body["citations"] == []
-    assert ood_body["answer"] == INSUFFICIENT_EVIDENCE_ANSWER
-    assert ood_body["applied_threshold"] == 0.67
+    assert ood_body["answer"].startswith(INSUFFICIENT_EVIDENCE_ANSWER)
+    assert ood_body["applied_threshold"] == 0.70
     assert ood_body["top_similarity"] is not None
-    assert ood_body["top_similarity"] < 0.67
+    assert ood_body["top_similarity"] < 0.70
+    assert ood_body["closest_document_title"] is not None
+    assert ood_body["closest_document_name"] is not None
+    assert ood_body["closest_document_name"].endswith(".pdf")
+    assert ood_body["closest_document_title"] in ood_body["answer"]
     assert len(ans_driver.calls) == 0  # CRITICAL: LLM was NEVER called!
 
     # 2) In-domain query (new customer payment terms) -> exact document & page citation
@@ -614,8 +664,10 @@ def test_rag_query_grounded_citations_and_hallucination_blocking(
     assert in_dom.status_code == 200, in_dom.text
     body = in_dom.json()
     assert body["has_sufficient_evidence"] is True
-    assert body["applied_threshold"] == 0.67
-    assert body["top_similarity"] >= 0.67
+    assert body["applied_threshold"] == 0.70
+    assert body["top_similarity"] >= 0.70
+    assert body["closest_document_title"] is None
+    assert body["closest_document_name"] is None
     assert len(body["citations"]) >= 2
     cited_pairs = {(c["document_name"], c["page_number"]) for c in body["citations"]}
     assert ("01_해외영업_업무규정.pdf", 3) in cited_pairs
@@ -624,7 +676,7 @@ def test_rag_query_grounded_citations_and_hallucination_blocking(
         c for c in body["citations"] if c["document_name"] == "01_해외영업_업무규정.pdf"
     )
     assert sales_cit["page_number"] == 3
-    assert sales_cit["similarity_score"] >= 0.67
+    assert sales_cit["similarity_score"] >= 0.70
     assert "30% Advance" in sales_cit["excerpt"]
     assert "선금 30%" in body["answer"]
     assert len(ans_driver.calls) == 1
@@ -730,8 +782,8 @@ def test_agent_search_knowledge_uses_real_rag_service_and_blocks_unrelated_queri
     out_mp900 = run_body["tool_calls"][0]["output_result_json"]
     assert out_mp900["source"] == "pgvector_rag"
     assert out_mp900["has_sufficient_evidence"] is True
-    assert out_mp900["applied_threshold"] == 0.67
-    assert out_mp900["top_similarity"] >= 0.67
+    assert out_mp900["applied_threshold"] == 0.70
+    assert out_mp900["top_similarity"] >= 0.70
     assert out_mp900["matches"] == out_mp900["results"]
     assert out_mp900["results"][0]["document_name"] == "03_품목_카탈로그.pdf"
     assert out_mp900["results"][0]["page_number"] == 3
@@ -910,3 +962,260 @@ def test_gemini_embedding_driver_wraps_multi_text_batch_as_content_list_and_qa_d
     assert "근거 기반 답변입니다." in answer
     assert captured_generate["config"].tools is None
     assert captured_generate["config"].temperature is None
+
+
+# ---------------------------------------------------------------------------
+# 6. Header/Footer Stripping, Clause Chunking, Empty-KB Refusal & Sample Indexer
+# ---------------------------------------------------------------------------
+
+
+def test_strip_page_headers_and_footers_removes_repeated_edges_and_boilerplate() -> None:
+    raw_pages = [
+        "\n".join(
+            [
+                "해외영업 업무규정",
+                "문서번호: TF-POL-001 | 분류: SALES_POLICY",
+                "시행일: 2026-01-01",
+                "Page 1 of 3",
+                "제1장 총칙",
+                "제1조(목적) 선박 부품 해외 수출 영업의 표준 절차를 규정한다.",
+                "TradeFlow Marine Parts Trading Co. — 사내 규정 (01.pdf)",
+                "1 / 3 페이지",
+            ]
+        ),
+        "\n".join(
+            [
+                "해외영업 업무규정",
+                "문서번호: TF-POL-001 | 분류: SALES_POLICY",
+                "시행일: 2026-01-01",
+                "Page 2 of 3",
+                "제2장 재고 판정",
+                "제2조(부분 출고 금지) 가용 재고 부족 시 전량 PROCUREMENT로 처리한다.",
+                "TradeFlow Marine Parts Trading Co. — 사내 규정 (01.pdf)",
+                "2 / 3 페이지",
+            ]
+        ),
+        "\n".join(
+            [
+                "해외영업 업무규정",
+                "문서번호: TF-POL-001 | 분류: SALES_POLICY",
+                "시행일: 2026-01-01",
+                "Page 3 of 3",
+                "제3장 결제조건",
+                "제3조(신규 거래처) 선금 30% 및 선적 전 잔금 70%를 원칙으로 한다.",
+                "TradeFlow Marine Parts Trading Co. — 사내 규정 (01.pdf)",
+                "3 / 3 페이지",
+            ]
+        ),
+    ]
+
+    cleaned = strip_page_headers_and_footers(raw_pages)
+    assert len(cleaned) == 3
+    for idx, page_text in enumerate(cleaned, start=1):
+        assert "해외영업 업무규정" not in page_text
+        assert "문서번호:" not in page_text
+        assert "시행일:" not in page_text
+        assert f"Page {idx} of 3" not in page_text
+        assert "TradeFlow Marine Parts Trading Co." not in page_text
+        assert f"{idx} / 3 페이지" not in page_text
+
+    assert "제1조(목적)" in cleaned[0]
+    assert "제2조(부분 출고 금지)" in cleaned[1]
+    assert "제3조(신규 거래처)" in cleaned[2]
+
+
+def test_clause_chunking_merges_tiny_lead_in_and_splits_oversized_clause_preserving_page() -> None:
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=A4)
+
+    # Page 1: short lead-in (<30 tokens) + 2 distinct numbered sections (>=30 tokens each)
+    c.setFont("Helvetica", 9)
+    c.drawString(30, 810, "TradeFlow Internal Manual")
+    c.drawString(30, 795, "Page 1 of 2")
+    c.drawString(30, 770, "Chapter 1 Overview")
+    c.drawString(
+        30,
+        750,
+        "1. Payment Policy: New overseas marine customers must pay 30% advance and 70% prior",
+    )
+    c.drawString(
+        30,
+        736,
+        "to shipment for the first two export orders unless a manager approves credit terms",
+    )
+    c.drawString(
+        30,
+        722,
+        "in writing with documented credit review evidence stored in the customer audit log.",
+    )
+    c.drawString(
+        30,
+        695,
+        "2. Cancellation Rule: Cancelling an ordered marine spare parts case with an ERP-synced",
+    )
+    c.drawString(
+        30,
+        681,
+        "purchase order strictly requires manager authorization and a written cancellation",
+    )
+    c.drawString(
+        30,
+        667,
+        "reason to control supplier cancellation penalties and ERP reversal accounting risk.",
+    )
+    c.drawString(30, 40, "TradeFlow Marine Parts Trading Co. - Confidential")
+    c.showPage()
+
+    # Page 2: one oversized clause (> 800 tokens) to verify overlap split keeping page_number=2
+    c.setFont("Helvetica", 7)
+    c.drawString(24, 825, "TradeFlow Internal Manual")
+    c.drawString(24, 815, "Page 2 of 2")
+    y = 800
+    c.drawString(
+        24,
+        y,
+        "1. Detailed Export Compliance Clause: Every marine spare part shipment must satisfy "
+        "HS code, country of origin, and incoterms rules.",
+    )
+    y -= 10
+    for idx in range(1, 68):
+        c.drawString(
+            24,
+            y,
+            f"Rule {idx:02d}: Verify hydraulic pump HS code, origin certificate, and USD "
+            f"fixed-decimal quotation totals before commercial invoice issuance.",
+        )
+        y -= 10
+        if y < 50:
+            break
+    c.drawString(24, 30, "TradeFlow Marine Parts Trading Co. - Confidential")
+    c.showPage()
+    c.save()
+
+    page_count, chunks = extract_pdf_page_chunks(buf.getvalue(), max_tokens=800, overlap_tokens=100)
+    assert page_count == 2
+
+    p1_chunks = [ch for ch in chunks if ch.page_number == 1]
+    p2_chunks = [ch for ch in chunks if ch.page_number == 2]
+
+    # Page 1: lead-in merged with section 1, section 2 separate -> 2 chunks with idx 0, 1
+    assert len(p1_chunks) == 2
+    assert [ch.chunk_index for ch in p1_chunks] == [0, 1]
+    assert "Chapter 1 Overview" in p1_chunks[0].content
+    assert "1. Payment Policy" in p1_chunks[0].content
+    assert "2. Cancellation Rule" in p1_chunks[1].content
+    assert "TradeFlow Internal Manual" not in p1_chunks[0].content
+    assert "Confidential" not in p1_chunks[1].content
+
+    # Page 2: oversized single clause splits into >= 2 chunks keeping exact page_number == 2
+    assert len(p2_chunks) >= 2
+    assert [ch.chunk_index for ch in p2_chunks] == list(range(len(p2_chunks)))
+    assert all(ch.page_number == 2 for ch in p2_chunks)
+    assert all(ch.token_count <= 800 for ch in p2_chunks)
+    p2_nums_0 = {w.rstrip(":") for w in p2_chunks[0].content.split() if w.rstrip(":").isdigit()}
+    p2_nums_1 = {w.rstrip(":") for w in p2_chunks[1].content.split() if w.rstrip(":").isdigit()}
+    assert p2_nums_0 & p2_nums_1
+
+
+def test_refusal_on_empty_knowledge_base_has_no_closest_doc_and_zero_llm_calls(
+    rag_test_env: tuple[TestClient, DeterministicTopicEmbeddingDriver, SpyRagAnswerDriver, Path],
+    staff_token: str,
+) -> None:
+    client, _emb_driver, ans_driver, _storage_dir = rag_test_env
+    res = client.post(
+        "/api/v1/knowledge/query",
+        headers=_auth_header(staff_token),
+        json={"question": "신규 거래처 결제 조건은?"},
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["has_sufficient_evidence"] is False
+    assert body["citations"] == []
+    assert body["answer"] == INSUFFICIENT_EVIDENCE_ANSWER
+    assert body["top_similarity"] is None
+    assert body["closest_document_title"] is None
+    assert body["closest_document_name"] is None
+    assert len(ans_driver.calls) == 0
+
+
+def test_index_sample_knowledge_script_maps_five_distinct_categories_and_cli_no_key(
+    db_session: Session,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib.util
+    import sys
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "index_sample_knowledge.py"
+    spec = importlib.util.spec_from_file_location("index_sample_knowledge", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["index_sample_knowledge"] = mod
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.modules.pop("index_sample_knowledge", None)
+
+    # 1) Exact 5 distinct categories (zero OTHER)
+    categories = [entry.category for entry in mod.SAMPLE_KNOWLEDGE_CATALOG]
+    assert len(categories) == 5
+    assert set(categories) == {
+        "SALES_POLICY",
+        "QUOTATION_GUIDE",
+        "PRODUCT_CATALOG",
+        "CUSTOMER_GUIDE",
+        "TRADE_MANUAL",
+    }
+    assert "OTHER" not in categories
+
+    # 2) Programmatic indexing is idempotent and supports --force re-indexing
+    storage_dir = tmp_path / "sample_idx_storage"
+    storage_dir.mkdir(parents=True, exist_ok=True)
+    test_settings = get_settings().model_copy(update={"storage_dir": str(storage_dir)})
+    emb_driver = DeterministicTopicEmbeddingDriver()
+
+    first = mod.index_sample_knowledge(
+        db_session,
+        knowledge_dir=SAMPLE_KNOWLEDGE_DIR,
+        force=False,
+        embedding_driver=emb_driver,
+        settings=test_settings,
+        verbose=False,
+    )
+    assert first.indexed_count == 5
+    assert first.skipped_count == 0
+    assert first.total_chunks == 45
+
+    db_docs = list(db_session.execute(select(KnowledgeDocument)).scalars())
+    assert len(db_docs) == 5
+    assert {d.category for d in db_docs} == set(categories)
+    assert all(d.category != "OTHER" for d in db_docs)
+
+    second = mod.index_sample_knowledge(
+        db_session,
+        knowledge_dir=SAMPLE_KNOWLEDGE_DIR,
+        force=False,
+        embedding_driver=emb_driver,
+        settings=test_settings,
+        verbose=False,
+    )
+    assert second.indexed_count == 0
+    assert second.skipped_count == 5
+
+    forced = mod.index_sample_knowledge(
+        db_session,
+        knowledge_dir=SAMPLE_KNOWLEDGE_DIR,
+        force=True,
+        embedding_driver=emb_driver,
+        settings=test_settings,
+        verbose=False,
+    )
+    assert forced.indexed_count == 5
+    assert forced.reindexed_count == 5
+    assert forced.total_chunks == 45
+
+    # 3) CLI exits cleanly with --skip-if-no-key and non-zero without it when GEMINI_API_KEY is ""
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    assert mod.main(["--skip-if-no-key"]) == 0
+    assert mod.main([]) == 1
+

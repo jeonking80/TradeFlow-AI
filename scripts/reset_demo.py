@@ -438,6 +438,52 @@ def locate_service_dirs() -> tuple[Path | None, Path | None]:
     return backend_dir, mock_erp_dir
 
 
+def _maybe_reindex_sample_knowledge(
+    tradeflow_url: str,
+    *,
+    skip_knowledge_index: bool,
+) -> None:
+    """Re-index the 5 sample knowledge PDFs when GEMINI_API_KEY is set."""
+    if skip_knowledge_index:
+        print("[reset_demo] --skip-knowledge-index set; skipped RAG knowledge re-indexing.")
+        return
+
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        print(
+            "[reset_demo] GEMINI_API_KEY is unset; skipped RAG knowledge re-indexing. "
+            "Run 'python scripts/index_sample_knowledge.py' once GEMINI_API_KEY is configured."
+        )
+        return
+
+    index_script = Path(__file__).resolve().parent / "index_sample_knowledge.py"
+    if not index_script.is_file():
+        print(
+            f"[reset_demo] WARNING: Knowledge indexer script not found at {index_script}; "
+            "skipping RAG re-indexing.",
+            file=sys.stderr,
+        )
+        return
+
+    env = os.environ.copy()
+    env["TRADEFLOW_DB_URL"] = tradeflow_url
+    print("[reset_demo] GEMINI_API_KEY detected; re-indexing 5 sample RAG knowledge PDFs...")
+    try:
+        subprocess.run(
+            [sys.executable, str(index_script)],
+            env=env,
+            check=True,
+        )
+    except (subprocess.CalledProcessError, OSError) as exc:
+        detail = f"exit={exc.returncode}" if isinstance(exc, subprocess.CalledProcessError) else type(exc).__name__
+        print(
+            f"[reset_demo] WARNING: Automatic RAG knowledge re-indexing failed ({detail}). "
+            "Core TradeFlow and Mock ERP databases were reset cleanly; you can retry with "
+            "'python scripts/index_sample_knowledge.py'.",
+            file=sys.stderr,
+        )
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Reset TradeFlow AI and Mock ERP databases to a clean demo state."
@@ -456,6 +502,11 @@ def parse_args() -> argparse.Namespace:
         "--no-seed",
         action="store_true",
         help="Only truncate tables and reset sequences without re-seeding",
+    )
+    parser.add_argument(
+        "--skip-knowledge-index",
+        action="store_true",
+        help="Skip automatic sample RAG knowledge PDF indexing even when GEMINI_API_KEY is set",
     )
     return parser.parse_args()
 
@@ -493,6 +544,11 @@ def main() -> int:
                 )
             else:
                 _seed_mock_erp_fallback(mock_erp_engine)
+
+            _maybe_reindex_sample_knowledge(
+                tradeflow_url,
+                skip_knowledge_index=args.skip_knowledge_index,
+            )
     finally:
         tradeflow_engine.dispose()
         mock_erp_engine.dispose()
@@ -503,3 +559,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

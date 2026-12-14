@@ -1348,5 +1348,7 @@ export interface KnowledgeQueryResponse {
   citations: KnowledgeCitation[];
   applied_threshold: number;
   top_similarity: number | null;
+  closest_document_title?: string | null;
+  closest_document_name?: string | null;
 }
 

@@ -63,6 +63,34 @@ docker compose exec backend python /app/scripts/reset_demo.py
 backend/.venv/bin/python scripts/reset_demo.py
 ```
 
+- `GEMINI_API_KEY` 환경 변수가 설정된 경우 `reset_demo.py`는 시드 적재 직후 `scripts/index_sample_knowledge.py`를 자동 호출하여 `sample_data/knowledge/`의 사내 규정·지침·카탈로그 5종 PDF를 각 정식 카테고리로 자동 재색인합니다.
+- `GEMINI_API_KEY`가 미설정되어 있거나 `--skip-knowledge-index` 옵션을 지정하면 RAG 재색인을 건너뛰고 안내 메시지를 출력합니다.
+
+### Internal Knowledge (RAG) Indexing & Threshold Tuning
+
+1. **사내 지식문서 5종 일괄 색인 (`scripts/index_sample_knowledge.py`)**
+
+   `sample_data/knowledge/`의 5개 PDF를 각각의 정식 제목·카테고리(`SALES_POLICY`, `QUOTATION_GUIDE`, `PRODUCT_CATALOG`, `CUSTOMER_GUIDE`, `TRADE_MANUAL`)로 멱등하게 색인합니다(이미 색인된 파일은 건너뛰며, `--force` 지정 시 기존 문서를 삭제 후 재색인):
+
+   ```bash
+   # Docker 컨테이너 내부에서 실행
+   docker compose exec backend python /app/scripts/index_sample_knowledge.py
+
+   # 또는 호스트 Python에서 실행 (기존 색인 강제 갱신 시 --force 추가)
+   GEMINI_API_KEY=... backend/.venv/bin/python scripts/index_sample_knowledge.py
+   GEMINI_API_KEY=... backend/.venv/bin/python scripts/index_sample_knowledge.py --force
+   ```
+
+   - `GEMINI_API_KEY`가 미설정일 때 오류 대신 정상 종료(exit 0)가 필요하면 `--skip-if-no-key` 옵션을 사용할 수 있습니다.
+
+2. **RAG 유사도 임계값 튜닝 및 Held-Out 평가 (`scripts/tune_rag_threshold.py`)**
+
+   격리된 `tradeflow_test` PostgreSQL DB에 5종 PDF를 실 `gemini-embedding-2`(768d)로 색인한 뒤, **Dev 세트**(도메인 내 8문항 + 도메인 외 5문항)로 후보 임계값 `T`를 산출하고 **Held-Out 평가 세트**(도메인 내 패러프레이즈 22문항 + 도메인 외 10문항)에서 Top-1 재현율·차단율·양측 마진(`>= 0.05`, `separation_gap >= 0.10`)을 검증합니다:
+
+   ```bash
+   GEMINI_API_KEY=... backend/.venv/bin/python scripts/tune_rag_threshold.py
+   ```
+
 ---
 
 ## API & Document Extraction Notes

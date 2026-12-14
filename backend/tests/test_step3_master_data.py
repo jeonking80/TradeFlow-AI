@@ -606,7 +606,7 @@ def test_settings_get_and_manager_only_patch_with_validation(
     assert data["default_markup_rate"] == "25.00"
     assert data["min_gross_margin_rate"] == "15.00"
     assert data["ocr_confidence_threshold"] == "70.00"
-    assert data["rag_similarity_threshold"] == "0.67"
+    assert data["rag_similarity_threshold"] == "0.70"
     assert data["rag_top_k"] == 5
     assert data["agent_max_steps"] == 12
 

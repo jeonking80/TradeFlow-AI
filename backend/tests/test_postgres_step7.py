@@ -220,14 +220,17 @@ def test_postgres_step7_pgvector_hnsw_rag_end_to_end(
                 assert res.status_code == 201, res.text
                 body = res.json()
                 assert body["page_count"] == 3
-                assert body["chunk_count"] == 3
+                assert body["chunk_count"] == 9
                 assert body["index_status"] == "INDEXED"
                 uploaded_ids[filename] = body["knowledge_doc_id"]
 
-            # Verify 5 documents and 15 vector(768) chunks stored in PostgreSQL
+            # Verify 5 documents and 45 clause-level vector(768) chunks stored in PostgreSQL
             with SessionTesting() as db:
                 assert db.execute(select(func.count(KnowledgeDocument.id))).scalar_one() == 5
-                assert db.execute(select(func.count(KnowledgeChunk.id))).scalar_one() == 15
+                assert db.execute(select(func.count(KnowledgeChunk.id))).scalar_one() == 45
+                sample_chunk = db.execute(select(KnowledgeChunk).limit(1)).scalar_one()
+                assert isinstance(sample_chunk.metadata_json, dict)
+                assert bool(sample_chunk.metadata_json.get("section_heading"))
 
             # Duplicate SHA-256 upload -> 409 DUPLICATE_KNOWLEDGE_DOCUMENT
             dup = client.post(
@@ -255,8 +258,11 @@ def test_postgres_step7_pgvector_hnsw_rag_end_to_end(
             ood_body = ood.json()
             assert ood_body["has_sufficient_evidence"] is False
             assert ood_body["citations"] == []
-            assert ood_body["answer"] == INSUFFICIENT_EVIDENCE_ANSWER
-            assert ood_body["top_similarity"] < 0.67
+            assert ood_body["answer"].startswith(INSUFFICIENT_EVIDENCE_ANSWER)
+            assert ood_body["top_similarity"] < 0.70
+            assert ood_body["closest_document_title"] is not None
+            assert ood_body["closest_document_name"] is not None
+            assert ood_body["closest_document_title"] in ood_body["answer"]
             assert len(ans_driver.calls) == 0
 
             # 4) In-domain native pgvector queries -> exact document + page citations
@@ -275,7 +281,7 @@ def test_postgres_step7_pgvector_hnsw_rag_end_to_end(
                 c for c in b1["citations"] if c["document_name"] == "01_해외영업_업무규정.pdf"
             )
             assert sales_cit["page_number"] == 3
-            assert sales_cit["similarity_score"] >= 0.67
+            assert sales_cit["similarity_score"] >= 0.70
             assert len(ans_driver.calls) == 1
 
             q_margin = client.post(
@@ -336,7 +342,7 @@ def test_postgres_step7_pgvector_hnsw_rag_end_to_end(
             assert t1["results"] == []
             assert t1["matches"] == []
 
-            # 6) DELETE -> PostgreSQL ON DELETE CASCADE deletes 3 chunks & removes stored file
+            # 6) DELETE -> PostgreSQL ON DELETE CASCADE deletes 9 chunks & removes stored file
             target_doc_id = uploaded_ids["03_품목_카탈로그.pdf"]
             del_res = client.delete(
                 f"/api/v1/knowledge/documents/{target_doc_id}",
@@ -347,7 +353,7 @@ def test_postgres_step7_pgvector_hnsw_rag_end_to_end(
 
             with SessionTesting() as db:
                 assert db.execute(select(func.count(KnowledgeDocument.id))).scalar_one() == 4
-                assert db.execute(select(func.count(KnowledgeChunk.id))).scalar_one() == 12
+                assert db.execute(select(func.count(KnowledgeChunk.id))).scalar_one() == 36
                 remaining_for_doc = db.execute(
                     select(func.count(KnowledgeChunk.id)).where(
                         KnowledgeChunk.knowledge_document_id == target_doc_id

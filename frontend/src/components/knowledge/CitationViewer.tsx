@@ -58,6 +58,10 @@ export function CitationViewer({ result }: CitationViewerProps) {
 
   const thresholdText = formatSimilarityScore(result.applied_threshold);
   const topSimilarityText = formatSimilarityScore(result.top_similarity);
+  const closestDocumentLabel =
+    result.closest_document_title?.trim() ||
+    result.closest_document_name?.trim() ||
+    null;
 
   // Refusal / Hallucination-Blocking Card
   if (!result.has_sufficient_evidence) {
@@ -96,6 +100,15 @@ export function CitationViewer({ result }: CitationViewerProps) {
             {result.answer ||
               "등록된 사내 문서에서 해당 질문에 답할 수 있는 충분한 근거를 확인하지 못했습니다."}
           </p>
+          {closestDocumentLabel && (
+            <div className="mt-2.5 inline-flex max-w-full items-center gap-1.5 rounded-lg border border-amber-200/80 bg-amber-50/70 px-2.5 py-1.5 text-[11px] font-medium text-amber-900">
+              <FileText className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+              <span className="break-words">
+                참고: 가장 유사한 등록 문서는 「{closestDocumentLabel}」이나 기준
+                유사도에 미달했습니다.
+              </span>
+            </div>
+          )}
           <p className="mt-2 text-[11px] text-slate-500">
             사내 문서의 유사도 기준({thresholdText})을 충족하는 근거가 없는 경우,
             추측성 답변을 생성하지 않도록 환각 방지 정책이 적용됩니다. 검색 키워드를
