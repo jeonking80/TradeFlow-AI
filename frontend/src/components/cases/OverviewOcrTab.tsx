@@ -280,7 +280,7 @@ export function OverviewOcrTab({ caseData, onRefresh }: OverviewOcrTabProps) {
               </div>
             </div>
             <Link
-              href="/agent"
+              href={`/agent?case_id=${caseData.id}`}
               className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400 bg-white px-3 py-1.5 text-xs font-semibold text-amber-900 transition hover:bg-amber-100"
             >
               AI Agent 콘솔에서 응답

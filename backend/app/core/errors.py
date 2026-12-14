@@ -73,12 +73,17 @@ class ErpRequestError(AppError):
     default_code = "ERP_REQUEST_FAILED"
 
 
-class LlmUnavailableError(AppError):
+class ServiceUnavailableError(AppError):
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    default_code = "SERVICE_UNAVAILABLE"
+
+
+class LlmUnavailableError(ServiceUnavailableError):
     status_code = status.HTTP_503_SERVICE_UNAVAILABLE
     default_code = "LLM_UNAVAILABLE"
 
 
-class OcrUnavailableError(AppError):
+class OcrUnavailableError(ServiceUnavailableError):
     status_code = status.HTTP_503_SERVICE_UNAVAILABLE
     default_code = "OCR_UNAVAILABLE"
 

@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.schemas.agent import AgentToolCallResponse
 from app.schemas.invoices import InvoiceResponse
 from app.schemas.purchase_orders import PurchaseOrderResponse
 from app.schemas.quotations import QuotationResponse
@@ -148,10 +149,16 @@ class CaseAgentRunSummary(BaseModel):
     trigger_source: str
     run_status: str
     stop_reason: str | None
+    start_case_status: str | None = None
+    end_case_status: str | None = None
     summary_message: str | None
+    error_message: str | None = None
     step_count: int
+    llm_model: str | None = None
+    total_tokens: int = 0
     started_at: datetime
     finished_at: datetime | None
+    tool_calls: list[AgentToolCallResponse] = Field(default_factory=list)
 
 
 class SrfqItem(BaseModel):
@@ -281,6 +288,15 @@ class InventoryCheckResponse(BaseModel):
 class ClarificationAnswerRequest(BaseModel):
     resolution_type: str | None = Field(default=None, max_length=64)
     answer_payload: dict[str, Any] = Field(default_factory=dict)
+    selected_product_id: int | None = Field(default=None, ge=1)
+    product_cache_id: int | None = Field(default=None, ge=1)
+    selected_part_number: str | None = Field(default=None, max_length=100)
+    part_number: str | None = Field(default=None, max_length=100)
+    supplier_codes: list[str] | None = None
+    selected_supplier_codes: list[str] | None = None
+    note: str | None = Field(default=None, max_length=1000)
+    confirm: bool | None = None
+    confirmed: bool | None = None
     comment: str | None = Field(default=None, max_length=1000)
     auto_resume_agent: bool = False
 

@@ -102,6 +102,20 @@ export default function CaseDetailPage({
     void loadCase(false);
   }, [loadCase]);
 
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const tabParam = new URLSearchParams(window.location.search).get("tab");
+    if (
+      tabParam === "overview" ||
+      tabParam === "supplier-quotes" ||
+      tabParam === "quotation" ||
+      tabParam === "po-invoice" ||
+      tabParam === "agent-logs"
+    ) {
+      setActiveTab(tabParam);
+    }
+  }, []);
+
   const handleRefresh = useCallback(async () => {
     await loadCase(true);
   }, [loadCase]);
@@ -200,6 +214,10 @@ export default function CaseDetailPage({
     currentStatus === "ORDERED" && hasErpSyncedPo;
   const blockedCancelByRole = requiresManagerToCancel && !isManager;
   const canCancel = !isTerminalStatus && !blockedCancelByRole;
+  const canRunOrResumeAgent =
+    currentStatus === "RECEIVED" ||
+    currentStatus === "NEEDS_CLARIFICATION" ||
+    currentStatus === "WAITING_SUPPLIER_QUOTES";
 
   const pendingClarificationCount = caseData.clarifications.filter(
     (c) => c.status === "PENDING",
@@ -330,13 +348,25 @@ export default function CaseDetailPage({
               새로고침
             </button>
 
-            <Link
-              href="/agent"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs font-semibold text-sky-700 transition hover:bg-sky-100"
-            >
-              <Bot className="h-3.5 w-3.5" />
-              AI Agent 실행 / 재개
-            </Link>
+            {canRunOrResumeAgent ? (
+              <Link
+                href={`/agent?case_id=${caseData.id}`}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs font-semibold text-sky-700 transition hover:bg-sky-100"
+              >
+                <Bot className="h-3.5 w-3.5" />
+                AI Agent 실행 / 재개
+              </Link>
+            ) : (
+              <button
+                type="button"
+                disabled
+                title="AI Agent 실행/재개는 RECEIVED, NEEDS_CLARIFICATION, WAITING_SUPPLIER_QUOTES 상태에서만 가능합니다"
+                className="inline-flex cursor-not-allowed items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-100 px-3 py-2 text-xs font-semibold text-slate-400"
+              >
+                <Bot className="h-3.5 w-3.5" />
+                AI Agent 실행 / 재개
+              </button>
+            )}
 
             {currentStatus === "APPROVED" && (
               <button

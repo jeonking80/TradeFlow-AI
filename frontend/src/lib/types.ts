@@ -1046,36 +1046,135 @@ export interface CreateEmailDraftRequest {
   recipient_email?: string;
 }
 
+export interface PendingClarificationSummary {
+  id: number;
+  case_id: number;
+  agent_run_id: number | null;
+  clarification_type: ClarificationType;
+  target_case_item_id: number | null;
+  question_text: string;
+  options_json: Array<Record<string, unknown>>;
+  status: ClarificationStatus;
+  response_json: Record<string, unknown> | null;
+  created_at: string;
+}
+
+export interface ClarificationAnswerRequest {
+  resolution_type?: string | null;
+  answer_payload?: Record<string, unknown>;
+  selected_product_id?: number | null;
+  product_cache_id?: number | null;
+  selected_part_number?: string | null;
+  supplier_codes?: string[] | null;
+  selected_supplier_codes?: string[] | null;
+  note?: string | null;
+  confirm?: boolean | null;
+  comment?: string | null;
+  auto_resume_agent?: boolean;
+}
+
+export interface ClarificationAnswerResponse {
+  clarification_id: number;
+  status: ClarificationStatus;
+  resolved_by: number;
+  restored_status: CaseStatus | null;
+  case_status: CaseStatus;
+  resumed_agent_run_id?: number | null;
+}
+
 export interface AgentToolCallSummary {
   id?: number;
   step_no: number;
   tool_name: string;
-  status: "SUCCESS" | "FAILED" | "BLOCKED";
-  duration_ms: number | null;
   input_args_json?: Record<string, unknown>;
   output_result_json?: Record<string, unknown> | null;
+  status: "SUCCESS" | "FAILED" | "BLOCKED";
   error_message?: string | null;
+  duration_ms: number | null;
   created_at?: string;
 }
 
 export interface AgentRunSummary {
   id: number;
   agent_run_id?: number;
-  case_id: number | null;
   resumed_from_run_id: number | null;
+  case_id: number | null;
   trigger_source?: string;
   user_prompt?: string | null;
-  start_case_status?: CaseStatus | null;
-  end_case_status?: CaseStatus | null;
   run_status: AgentRunStatus;
   stop_reason: AgentStopReason | null;
+  case_status_before?: CaseStatus | string | null;
+  case_status_after?: CaseStatus | string | null;
+  start_case_status?: CaseStatus | string | null;
+  end_case_status?: CaseStatus | string | null;
+  assistant_summary?: string | null;
   summary_message?: string | null;
   error_message?: string | null;
   step_count?: number;
+  llm_model?: string | null;
+  total_tokens?: number | null;
   started_at: string;
   finished_at: string | null;
+  pending_clarification?: PendingClarificationSummary | null;
   tool_calls?: AgentToolCallSummary[];
 }
+
+export interface AgentRunResponse {
+  id: number;
+  agent_run_id: number;
+  resumed_from_run_id: number | null;
+  case_id: number | null;
+  trigger_source: string;
+  user_prompt: string | null;
+  run_status: AgentRunStatus;
+  stop_reason: AgentStopReason | null;
+  case_status_before: CaseStatus | string | null;
+  case_status_after: CaseStatus | string | null;
+  start_case_status: CaseStatus | string | null;
+  end_case_status: CaseStatus | string | null;
+  assistant_summary: string | null;
+  summary_message: string | null;
+  error_message: string | null;
+  step_count: number;
+  llm_model: string | null;
+  total_tokens: number | null;
+  started_at: string;
+  finished_at: string | null;
+  pending_clarification: PendingClarificationSummary | null;
+  tool_calls: AgentToolCallSummary[];
+}
+
+export interface AgentRunListResponse {
+  items: AgentRunResponse[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+}
+
+export type AgentTriggerSource =
+  | "USER_CHAT"
+  | "DOCUMENT_UPLOAD"
+  | "CLARIFICATION_RESUME"
+  | "SUPPLIER_QUOTE_UPLOAD"
+  | "FOLDER_AUTOMATION";
+
+export type AgentResumeTriggerSource =
+  | "CLARIFICATION_RESUME"
+  | "SUPPLIER_QUOTE_UPLOAD"
+  | "USER_CHAT";
+
+export interface CreateAgentRunRequest {
+  case_id?: number;
+  user_prompt?: string;
+  trigger_source?: AgentTriggerSource;
+}
+
+export interface ResumeAgentRunRequest {
+  user_prompt?: string;
+  trigger_source?: AgentResumeTriggerSource;
+}
+
 
 export interface CaseDetailResponse {
   id: number;

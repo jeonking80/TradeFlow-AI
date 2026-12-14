@@ -3,17 +3,27 @@
 import { useState } from "react";
 import Link from "next/link";
 import {
+  AlertCircle,
   ArrowRight,
   Bot,
   ChevronDown,
   ChevronUp,
   Clock,
+  ExternalLink,
   GitBranch,
+  Loader2,
+  Play,
   Terminal,
 } from "lucide-react";
 
-import type { CaseDetailResponse } from "@/lib/types";
-import { AGENT_RUN_STATUS_META, formatDateTime } from "./helpers";
+import { ToolCallTimeline } from "@/components/agent/ToolCallTimeline";
+import { apiFetch } from "@/lib/api";
+import type { AgentRunResponse, CaseDetailResponse } from "@/lib/types";
+import {
+  AGENT_RUN_STATUS_META,
+  formatApiError,
+  formatDateTime,
+} from "./helpers";
 
 interface AgentLogsTabProps {
   caseData: CaseDetailResponse;
@@ -21,11 +31,57 @@ interface AgentLogsTabProps {
 
 export function AgentLogsTab({ caseData }: AgentLogsTabProps) {
   const [expandedRunId, setExpandedRunId] = useState<number | null>(null);
+  const [runDetailsById, setRunDetailsById] = useState<
+    Record<number, AgentRunResponse>
+  >({});
+  const [loadingRunId, setLoadingRunId] = useState<number | null>(null);
+  const [detailErrorById, setDetailErrorById] = useState<
+    Record<number, string>
+  >({});
 
   const runs = [...caseData.agent_runs].sort(
     (a, b) =>
       new Date(b.started_at).getTime() - new Date(a.started_at).getTime(),
   );
+
+  async function handleToggleExpand(
+    runId: number,
+    hasInlineToolCalls: boolean,
+  ) {
+    if (expandedRunId === runId) {
+      setExpandedRunId(null);
+      return;
+    }
+    setExpandedRunId(runId);
+
+    if (hasInlineToolCalls || runDetailsById[runId]) {
+      return;
+    }
+
+    setLoadingRunId(runId);
+    setDetailErrorById((prev) => {
+      const next = { ...prev };
+      delete next[runId];
+      return next;
+    });
+
+    try {
+      const detail = await apiFetch<AgentRunResponse>(
+        `/api/v1/agent/runs/${runId}`,
+      );
+      setRunDetailsById((prev) => ({ ...prev, [runId]: detail }));
+    } catch (err) {
+      setDetailErrorById((prev) => ({
+        ...prev,
+        [runId]: formatApiError(
+          err,
+          `실행(#${runId})의 도구 호출 상세를 불러오지 못했습니다.`,
+        ),
+      }));
+    } finally {
+      setLoadingRunId((prev) => (prev === runId ? null : prev));
+    }
+  }
 
   return (
     <div className="space-y-4">
@@ -35,12 +91,12 @@ export function AgentLogsTab({ caseData }: AgentLogsTabProps) {
             AI Agent 실행 및 도구 호출 감사 로그 ({runs.length}건)
           </h3>
           <p className="mt-0.5 text-xs text-slate-500">
-            DB 상태 기반 Pause / Resume 실행 체인 및 허용 도구 12종 호출 이력을
-            확인합니다.
+            DB 상태 기반 Pause / Resume 실행 체인 및 허용 도구 12종 호출 입출력
+            JSON을 확인합니다.
           </p>
         </div>
         <Link
-          href="/agent"
+          href={`/agent?case_id=${caseData.id}`}
           className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3.5 py-2 text-xs font-semibold text-sky-700 transition hover:bg-sky-100"
         >
           <Bot className="h-3.5 w-3.5" />
@@ -63,22 +119,48 @@ export function AgentLogsTab({ caseData }: AgentLogsTabProps) {
             기록됩니다.
           </p>
           <Link
-            href="/agent"
+            href={`/agent?case_id=${caseData.id}`}
             className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-[#0f172a] px-4 py-2 text-xs font-semibold text-white transition hover:bg-slate-800"
           >
             <Bot className="h-3.5 w-3.5" />
-            AI Agent 콘솔로 이동
+            AI Agent 콘솔에서 실행
           </Link>
         </div>
       ) : (
         <div className="space-y-3">
           {runs.map((run) => {
             const runId = run.agent_run_id ?? run.id;
+            const detail = runDetailsById[runId];
             const statusMeta =
               AGENT_RUN_STATUS_META[run.run_status] ??
               AGENT_RUN_STATUS_META.COMPLETED;
             const isExpanded = expandedRunId === runId;
-            const toolCalls = run.tool_calls ?? [];
+            const inlineToolCalls = run.tool_calls ?? [];
+            const toolCalls =
+              detail?.tool_calls ??
+              (inlineToolCalls.length > 0 ? inlineToolCalls : []);
+            const stepCount = detail?.step_count ?? run.step_count ?? toolCalls.length;
+            const statusBefore =
+              detail?.case_status_before ??
+              detail?.start_case_status ??
+              run.case_status_before ??
+              run.start_case_status ??
+              null;
+            const statusAfter =
+              detail?.case_status_after ??
+              detail?.end_case_status ??
+              run.case_status_after ??
+              run.end_case_status ??
+              null;
+            const summaryText =
+              detail?.assistant_summary ??
+              detail?.summary_message ??
+              run.assistant_summary ??
+              run.summary_message ??
+              null;
+            const errorText = detail?.error_message ?? run.error_message ?? null;
+            const isLoadingDetail = loadingRunId === runId;
+            const detailError = detailErrorById[runId] ?? null;
 
             return (
               <div
@@ -101,7 +183,7 @@ export function AgentLogsTab({ caseData }: AgentLogsTabProps) {
                           stop_reason: {run.stop_reason}
                         </span>
                       )}
-                      {run.resumed_from_run_id && (
+                      {run.resumed_from_run_id !== null && (
                         <span className="inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-mono text-[10px] font-medium text-indigo-700">
                           <GitBranch className="h-3 w-3" />
                           resumed from #{run.resumed_from_run_id}
@@ -117,89 +199,86 @@ export function AgentLogsTab({ caseData }: AgentLogsTabProps) {
                       {run.finished_at && (
                         <span>종료: {formatDateTime(run.finished_at)}</span>
                       )}
-                      {run.start_case_status && run.end_case_status && (
+                      {statusBefore && statusAfter && (
                         <span className="font-mono text-slate-600">
-                          {run.start_case_status} → {run.end_case_status}
+                          {statusBefore} → {statusAfter}
                         </span>
                       )}
-                      {run.step_count !== undefined && (
-                        <span>Steps: {run.step_count}</span>
-                      )}
+                      <span>Steps: {stepCount}</span>
                     </div>
                   </div>
 
-                  {toolCalls.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {run.run_status === "PAUSED" && (
+                      <Link
+                        href={`/agent?case_id=${caseData.id}&run_id=${runId}`}
+                        className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1.5 text-xs font-semibold text-white transition hover:bg-amber-700"
+                      >
+                        <Play className="h-3 w-3" />
+                        재개
+                      </Link>
+                    )}
+
+                    <Link
+                      href={`/agent?case_id=${caseData.id}&run_id=${runId}`}
+                      className="inline-flex items-center gap-1 rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1.5 text-xs font-medium text-sky-700 transition hover:bg-sky-100"
+                    >
+                      콘솔에서 보기
+                      <ExternalLink className="h-3 w-3" />
+                    </Link>
+
                     <button
                       type="button"
                       onClick={() =>
-                        setExpandedRunId(isExpanded ? null : runId)
+                        void handleToggleExpand(
+                          runId,
+                          inlineToolCalls.length > 0,
+                        )
                       }
                       className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-100"
                     >
                       <Terminal className="h-3.5 w-3.5" />
-                      도구 호출 ({toolCalls.length})
+                      도구 호출 ({stepCount})
                       {isExpanded ? (
                         <ChevronUp className="h-3.5 w-3.5" />
                       ) : (
                         <ChevronDown className="h-3.5 w-3.5" />
                       )}
                     </button>
-                  )}
+                  </div>
                 </div>
 
-                {run.summary_message && (
-                  <p className="mt-2.5 rounded-lg border border-slate-100 bg-slate-50/80 px-3 py-2 text-xs leading-relaxed text-slate-700">
-                    {run.summary_message}
+                {summaryText && (
+                  <p className="mt-2.5 whitespace-pre-wrap rounded-lg border border-slate-100 bg-slate-50/80 px-3 py-2 text-xs leading-relaxed text-slate-700">
+                    {summaryText}
                   </p>
                 )}
 
-                {run.error_message && (
+                {errorText && (
                   <p className="mt-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
-                    오류: {run.error_message}
+                    오류: {errorText}
                   </p>
                 )}
 
-                {isExpanded && toolCalls.length > 0 && (
-                  <div className="mt-3 space-y-2 border-t border-slate-100 pt-3">
-                    {toolCalls.map((tc) => (
-                      <div
-                        key={tc.id ?? `${runId}-${tc.step_no}`}
-                        className="rounded-lg border border-slate-200 bg-slate-50/60 p-3 text-xs"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
-                            <span className="font-mono text-[10px] font-bold text-slate-500">
-                              STEP {tc.step_no}
-                            </span>
-                            <span className="font-mono font-semibold text-slate-900">
-                              {tc.tool_name}
-                            </span>
-                            <span
-                              className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
-                                tc.status === "SUCCESS"
-                                  ? "bg-emerald-100 text-emerald-800"
-                                  : tc.status === "BLOCKED"
-                                    ? "bg-amber-100 text-amber-800"
-                                    : "bg-rose-100 text-rose-800"
-                              }`}
-                            >
-                              {tc.status}
-                            </span>
-                          </div>
-                          {tc.duration_ms !== null &&
-                            tc.duration_ms !== undefined && (
-                              <span className="font-mono text-[11px] text-slate-500">
-                                {tc.duration_ms} ms
-                              </span>
-                            )}
-                        </div>
-                        {tc.error_message && (
-                          <div className="mt-1.5 text-rose-700">
-                            {tc.error_message}
-                          </div>
-                        )}
+                {isExpanded && (
+                  <div className="mt-3 border-t border-slate-100 pt-3">
+                    {isLoadingDetail ? (
+                      <div className="flex items-center justify-center gap-2 py-6 text-xs text-slate-500">
+                        <Loader2 className="h-4 w-4 animate-spin text-sky-600" />
+                        도구 호출 입출력 로그를 불러오는 중...
                       </div>
-                    ))}
+                    ) : detailError ? (
+                      <div className="flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+                        <AlertCircle className="h-4 w-4 shrink-0" />
+                        <span>{detailError}</span>
+                      </div>
+                    ) : (
+                      <ToolCallTimeline
+                        toolCalls={toolCalls}
+                        compact
+                        emptyMessage="이 실행에 기록된 도구 호출이 없습니다."
+                      />
+                    )}
                   </div>
                 )}
               </div>

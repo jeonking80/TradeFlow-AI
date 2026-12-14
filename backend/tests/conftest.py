@@ -17,7 +17,12 @@ from app.models.agent import AgentRun, AgentToolCall, EmailDraft, PendingClarifi
 from app.models.cases import Document, RfqCase, RfqCaseItem
 from app.models.enums import UserRole
 from app.models.master import Customer, ProductCache, ProductTradeMeta, User
-from app.models.operations import ErpSyncLog, SystemSetting
+from app.models.operations import (
+    ErpSyncLog,
+    KnowledgeChunk,
+    KnowledgeDocument,
+    SystemSetting,
+)
 from app.models.procurement import SupplierQuote, SupplierQuoteItem, SupplierRfq
 from app.models.trade_docs import (
     CommercialInvoice,
@@ -70,6 +75,8 @@ def db_session() -> Generator[Session, None, None]:
         PurchaseOrderItem,
         CommercialInvoice,
         ErpSyncLog,
+        KnowledgeDocument,
+        KnowledgeChunk,
         SystemSetting,
     ):
         model_cls.__table__.create(bind=engine)

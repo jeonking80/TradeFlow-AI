@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.config import get_settings
 from app.core.errors import RequestIDMiddleware, register_exception_handlers
 from app.routers import (
+    agent,
     auth,
     cases,
     customers,
@@ -60,6 +61,7 @@ def create_app() -> FastAPI:
     app.include_router(quotations.router, prefix=api_prefix)
     app.include_router(purchase_orders.router, prefix=api_prefix)
     app.include_router(invoices.router, prefix=api_prefix)
+    app.include_router(agent.router, prefix=api_prefix)
     app.include_router(erp.router, prefix=api_prefix)
     app.include_router(settings.router, prefix=api_prefix)
 

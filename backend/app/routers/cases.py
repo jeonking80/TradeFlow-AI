@@ -25,7 +25,7 @@ from app.core.state_machine import (
     validate_case_transition,
 )
 from app.db import get_db
-from app.models.agent import AgentRun, EmailDraft, PendingClarification
+from app.models.agent import AgentRun, AgentToolCall, EmailDraft, PendingClarification
 from app.models.cases import Document, RfqCase, RfqCaseItem
 from app.models.enums import CaseStatus, ClarificationStatus, QuotationStatus, SupplierRfqStatus
 from app.models.master import Customer, ProductCache, ProductTradeMeta, User
@@ -40,6 +40,7 @@ from app.models.trade_docs import (
 from app.routers.invoices import serialize_invoice
 from app.routers.purchase_orders import serialize_purchase_order
 from app.routers.quotations import serialize_quotation
+from app.schemas.agent import AgentToolCallResponse
 from app.schemas.cases import (
     CancelCaseRequest,
     CancelCaseResponse,
@@ -73,10 +74,19 @@ from app.schemas.cases import (
     SupplierQuoteSelectRequest,
     SupplierQuoteSelectResponse,
 )
+from app.services.agent_service import (
+    AgentLlmDriver,
+    get_agent_llm_driver,
+    resume_agent_run,
+)
 from app.services.comparison_service import compare_supplier_quotes, select_supplier_quote
 from app.services.email_draft_service import create_email_draft
 from app.services.erp_client import ErpClient, get_erp_client
-from app.services.extraction_service import is_non_fob_incoterms
+from app.services.extraction_service import (
+    DocumentExtractionService,
+    get_extraction_service,
+    is_non_fob_incoterms,
+)
 from app.services.pdf_service import generate_srfq_pdf, pdf_content_disposition
 from app.services.pricing_service import (
     DEFAULT_SUPPLIER_QUOTE_DUE_DAYS,
@@ -410,6 +420,18 @@ def _build_case_detail(db: Session, case: RfqCase) -> CaseDetailResponse:
             .order_by(AgentRun.started_at.desc(), AgentRun.id.desc())
         ).scalars()
     )
+    tool_calls_by_run: dict[int, list[AgentToolCall]] = {ar.id: [] for ar in agent_runs}
+    if agent_runs:
+        for tc in db.execute(
+            select(AgentToolCall)
+            .where(AgentToolCall.agent_run_id.in_([ar.id for ar in agent_runs]))
+            .order_by(
+                AgentToolCall.agent_run_id.asc(),
+                AgentToolCall.step_no.asc(),
+                AgentToolCall.id.asc(),
+            )
+        ).scalars():
+            tool_calls_by_run.setdefault(tc.agent_run_id, []).append(tc)
 
     return CaseDetailResponse(
         id=case.id,
@@ -488,10 +510,19 @@ def _build_case_detail(db: Session, case: RfqCase) -> CaseDetailResponse:
                 trigger_source=ar.trigger_source,
                 run_status=ar.run_status,
                 stop_reason=ar.stop_reason,
+                start_case_status=ar.start_case_status.value if ar.start_case_status else None,
+                end_case_status=ar.end_case_status.value if ar.end_case_status else None,
                 summary_message=ar.summary_message,
+                error_message=ar.error_message,
                 step_count=ar.step_count,
+                llm_model=ar.llm_model,
+                total_tokens=ar.total_tokens,
                 started_at=ar.started_at,
                 finished_at=ar.finished_at,
+                tool_calls=[
+                    AgentToolCallResponse.model_validate(tc)
+                    for tc in tool_calls_by_run.get(ar.id, [])
+                ],
             )
             for ar in agent_runs
         ],
@@ -948,6 +979,9 @@ def answer_clarification(
     payload: ClarificationAnswerRequest,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    erp_client: ErpClient = Depends(get_erp_client),
+    llm_driver: AgentLlmDriver | None = Depends(get_agent_llm_driver),
+    extraction_service: DocumentExtractionService = Depends(get_extraction_service),
 ) -> ClarificationAnswerResponse:
     """Resolve a pending clarification and restore previous_status once all are resolved."""
     case = _get_case_or_404(db, case_id)
@@ -998,13 +1032,62 @@ def answer_clarification(
                 },
             )
 
-    # Apply structured product match resolution when provided
-    ans = payload.answer_payload or {}
-    if payload.resolution_type == "SELECT_PRODUCT_MATCH" or (
-        "selected_product_id" in ans or "selected_part_number" in ans
+    # Merge top-level convenience fields and answer_payload
+    ans: dict[str, Any] = dict(payload.answer_payload or {})
+    if payload.selected_product_id is not None and "selected_product_id" not in ans:
+        ans["selected_product_id"] = payload.selected_product_id
+    if payload.product_cache_id is not None and "product_cache_id" not in ans:
+        ans["product_cache_id"] = payload.product_cache_id
+    if payload.selected_part_number is not None and "selected_part_number" not in ans:
+        ans["selected_part_number"] = payload.selected_part_number
+    if payload.part_number is not None and "part_number" not in ans:
+        ans["part_number"] = payload.part_number
+    if payload.supplier_codes is not None and "supplier_codes" not in ans:
+        ans["supplier_codes"] = payload.supplier_codes
+    if payload.selected_supplier_codes is not None and "selected_supplier_codes" not in ans:
+        ans["selected_supplier_codes"] = payload.selected_supplier_codes
+    if payload.note is not None and "note" not in ans:
+        ans["note"] = payload.note
+    if payload.confirm is not None and "confirm" not in ans:
+        ans["confirm"] = payload.confirm
+    if payload.confirmed is not None and "confirmed" not in ans:
+        ans["confirmed"] = payload.confirmed
+
+    # 1) Product match resolution (PRODUCT_MISMATCH)
+    selected_prod_id = ans.get("selected_product_id") or ans.get("product_cache_id")
+    selected_part_no = ans.get("selected_part_number") or ans.get("part_number")
+    has_product_selection = (
+        isinstance(selected_prod_id, int) and not isinstance(selected_prod_id, bool)
+    ) or (isinstance(selected_part_no, str) and bool(selected_part_no.strip()))
+
+    if clar.clarification_type == "PRODUCT_MISMATCH" and not has_product_selection:
+        raise ValidationError(
+            "Resolving PRODUCT_MISMATCH requires selected_product_id, product_cache_id, "
+            "or part_number.",
+            code="PRODUCT_SELECTION_REQUIRED",
+            status_code=422,
+            details={"case_id": case.id, "clarification_id": clar.id},
+        )
+
+    if (
+        payload.resolution_type == "SELECT_PRODUCT_MATCH"
+        or clar.clarification_type == "PRODUCT_MISMATCH"
+        or has_product_selection
     ):
         target_ci_id = ans.get("case_item_id") or clar.target_case_item_id
-        if isinstance(target_ci_id, int):
+        if not isinstance(target_ci_id, int):
+            unmatched_items = list(
+                db.execute(
+                    select(RfqCaseItem).where(
+                        RfqCaseItem.case_id == case.id,
+                        RfqCaseItem.product_cache_id.is_(None),
+                    )
+                ).scalars()
+            )
+            if len(unmatched_items) == 1:
+                target_ci_id = unmatched_items[0].id
+
+        if isinstance(target_ci_id, int) and has_product_selection:
             ci = db.execute(
                 select(RfqCaseItem).where(
                     RfqCaseItem.id == target_ci_id,
@@ -1013,30 +1096,94 @@ def answer_clarification(
             ).scalar_one_or_none()
             if ci is not None:
                 prod: ProductCache | None = None
-                if isinstance(ans.get("selected_product_id"), int):
+                if isinstance(selected_prod_id, int) and not isinstance(selected_prod_id, bool):
                     prod = db.execute(
-                        select(ProductCache).where(ProductCache.id == ans["selected_product_id"])
+                        select(ProductCache).where(ProductCache.id == selected_prod_id)
                     ).scalar_one_or_none()
-                elif isinstance(ans.get("selected_part_number"), str):
+                    if prod is None:
+                        raise NotFoundError(
+                            f"Product {selected_prod_id} was not found.",
+                            details={"product_cache_id": selected_prod_id},
+                        )
+                elif isinstance(selected_part_no, str) and selected_part_no.strip():
                     prod = db.execute(
                         select(ProductCache).where(
                             func.upper(func.trim(ProductCache.part_number))
-                            == ans["selected_part_number"].strip().upper()
+                            == selected_part_no.strip().upper()
                         )
                     ).scalar_one_or_none()
+                    if prod is None:
+                        raise NotFoundError(
+                            f"Product part_number '{selected_part_no}' was not found.",
+                            details={"selected_part_number": selected_part_no},
+                        )
                 if prod is not None:
+                    # Preserve original ci.raw_part_number provenance while linking catalog product
                     ci.product_cache_id = prod.id
-                    ci.raw_part_number = prod.part_number
+                    ci.unit = prod.unit or ci.unit
                     ci.is_uncertain = False
                     db.add(ci)
+                    ans["selected_product_id"] = prod.id
+                    ans["product_cache_id"] = prod.id
+                    ans["selected_part_number"] = prod.part_number
+
+    # 2) Supplier assignment normalization (UNREGISTERED_PRICE_OR_SUPPLIER)
+    raw_sup_codes = ans.get("supplier_codes") or ans.get("selected_supplier_codes")
+    normalized_supplier_codes: list[str] | None = None
+    if isinstance(raw_sup_codes, list):
+        normalized_supplier_codes = [
+            str(code).strip().upper()
+            for code in raw_sup_codes
+            if isinstance(code, str) and code.strip()
+        ]
+        if normalized_supplier_codes:
+            ans["supplier_codes"] = normalized_supplier_codes
+            ans["selected_supplier_codes"] = normalized_supplier_codes
+
+    if clar.clarification_type == "UNREGISTERED_PRICE_OR_SUPPLIER" and normalized_supplier_codes:
+        # Transition target item (or PENDING items) to PROCUREMENT so resumed SRFQ succeeds
+        if clar.target_case_item_id is not None:
+            target_items = list(
+                db.execute(
+                    select(RfqCaseItem).where(
+                        RfqCaseItem.id == clar.target_case_item_id,
+                        RfqCaseItem.case_id == case.id,
+                    )
+                ).scalars()
+            )
+        else:
+            target_items = list(
+                db.execute(
+                    select(RfqCaseItem).where(
+                        RfqCaseItem.case_id == case.id,
+                        RfqCaseItem.fulfillment_source == "PENDING",
+                    )
+                ).scalars()
+            )
+        for ci in target_items:
+            ci.fulfillment_source = "PROCUREMENT"
+            ci.confirmed_unit_cost = None
+            db.add(ci)
+
+    # 3) Note / confirmation normalization (ORIGIN_MISMATCH, INCOTERMS_SURCHARGE, etc.)
+    effective_note = ans.get("note") or payload.comment
+    effective_confirm = ans.get("confirm") if "confirm" in ans else ans.get("confirmed")
 
     now_utc = datetime.now(UTC)
     clar.status = ClarificationStatus.RESOLVED.value
-    clar.response_json = {
+    response_record: dict[str, Any] = {
         "resolution_type": payload.resolution_type,
         "answer_payload": ans,
         "comment": payload.comment,
     }
+    if normalized_supplier_codes:
+        response_record["supplier_codes"] = normalized_supplier_codes
+    if effective_note is not None:
+        response_record["note"] = effective_note
+    if isinstance(effective_confirm, bool):
+        response_record["confirm"] = effective_confirm
+        response_record["confirmed"] = effective_confirm
+    clar.response_json = response_record
     clar.resolved_by = current_user.id
     clar.resolved_at = now_utc
     db.add(clar)
@@ -1059,13 +1206,29 @@ def answer_clarification(
         db.add(case)
 
     db.commit()
+
+    resumed_run_id: int | None = None
+    if payload.auto_resume_agent and remaining_pending == 0 and clar.agent_run_id is not None:
+        resumed = resume_agent_run(
+            db,
+            orig_run_id=clar.agent_run_id,
+            user_prompt=payload.comment or (str(effective_note) if effective_note else None),
+            trigger_source="CLARIFICATION_RESUME",
+            current_user=current_user,
+            erp_client=erp_client,
+            llm_driver=llm_driver,
+            extraction_service=extraction_service,
+        )
+        resumed_run_id = resumed.id
+        db.refresh(case)
+
     return ClarificationAnswerResponse(
         clarification_id=clar.id,
         status=clar.status,
         resolved_by=current_user.id,
         restored_status=restored_status,
         case_status=case.status.value,
-        resumed_agent_run_id=None,
+        resumed_agent_run_id=resumed_run_id,
     )
 
 
