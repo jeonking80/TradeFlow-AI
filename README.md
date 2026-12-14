@@ -51,6 +51,18 @@ docker compose up -d --build
 | `STAFF` | `staff@tradeflow.local` | `Staff1234!` | Kim Minsoo | 일반 무역 업무, 정상 마진 견적 승인, Agent 실행, RAG 질의 |
 | `MANAGER` | `manager@tradeflow.local` | `Manager1234!` | Park Jihoon | `STAFF` 전체 + 신규 거래처 승인, 저마진 예외 승인, 지식문서/설정/사용자 관리 |
 
+### Reset Demo Data
+
+`tradeflow` / `mock_erp` 양쪽 DB의 테이블과 문서 번호 시퀀스(`seq_case_no`, `seq_srfq_no`, `seq_quo_no`, `seq_po_no`, `seq_inv_no`, `seq_erp_po_no`)를 초기화하고 초기 시드를 재적재하려면 아래 명령 중 하나를 실행합니다:
+
+```bash
+# Docker 컨테이너 내부에서 실행
+docker compose exec backend python /app/scripts/reset_demo.py
+
+# 또는 호스트 Python(localhost:5432)에서 실행
+backend/.venv/bin/python scripts/reset_demo.py
+```
+
 ---
 
 ## Documentation

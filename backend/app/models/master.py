@@ -1,7 +1,6 @@
 """Master data and auth ORM models (users, customers, products_cache, product_trade_meta)."""
 
 from datetime import datetime
-from decimal import Decimal
 
 from sqlalchemy import (
     JSON,
@@ -12,7 +11,6 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
-    Numeric,
     String,
     Text,
     func,
@@ -213,15 +211,9 @@ class ProductCache(Base):
 
 
 class ProductTradeMeta(Base):
-    """TradeFlow-owned trade metadata per product (HS code, origin country, markup override)."""
+    """TradeFlow-owned trade metadata per product (HS code, origin country)."""
 
     __tablename__ = "product_trade_meta"
-    __table_args__ = (
-        CheckConstraint(
-            "default_markup_rate IS NULL OR default_markup_rate >= 0",
-            name="product_trade_meta_markup_non_negative",
-        ),
-    )
 
     id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     product_cache_id: Mapped[int] = mapped_column(
@@ -232,7 +224,6 @@ class ProductTradeMeta(Base):
     )
     hs_code: Mapped[str] = mapped_column(String(20), nullable=False)
     origin_country: Mapped[str] = mapped_column(String(100), nullable=False)
-    default_markup_rate: Mapped[Decimal | None] = mapped_column(Numeric(5, 2), nullable=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
     updated_by: Mapped[int | None] = mapped_column(
         BigInteger,

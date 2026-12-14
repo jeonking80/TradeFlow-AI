@@ -163,7 +163,6 @@ def upgrade() -> None:
             product_cache_id    BIGINT NOT NULL UNIQUE REFERENCES products_cache(id) ON DELETE CASCADE,
             hs_code             VARCHAR(20) NOT NULL,
             origin_country      VARCHAR(100) NOT NULL,
-            default_markup_rate NUMERIC(5,2) CHECK (default_markup_rate IS NULL OR default_markup_rate >= 0),
             notes               TEXT,
             updated_by          BIGINT REFERENCES users(id),
             created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -590,6 +589,7 @@ def upgrade() -> None:
         CREATE TABLE agent_runs (
             id                  BIGSERIAL PRIMARY KEY,
             case_id             BIGINT REFERENCES rfq_cases(id) ON DELETE CASCADE,
+            resumed_from_run_id BIGINT REFERENCES agent_runs(id) ON DELETE SET NULL,
             triggered_by        BIGINT REFERENCES users(id),
             trigger_source      VARCHAR(30) NOT NULL
                                 CHECK (trigger_source IN ('USER_CHAT', 'DOCUMENT_UPLOAD', 'CLARIFICATION_RESUME', 'SUPPLIER_QUOTE_UPLOAD', 'FOLDER_AUTOMATION')),
@@ -602,7 +602,7 @@ def upgrade() -> None:
                                 CHECK (stop_reason IS NULL OR stop_reason IN (
                                     'NEEDS_CLARIFICATION',
                                     'WAITING_SUPPLIER_QUOTES',
-                                    'QUOTATION_PENDING_APPROVAL',
+                                    'QUOTATION_CREATED',
                                     'MAX_STEPS_REACHED',
                                     'COMPLETED',
                                     'ERROR'
@@ -619,6 +619,7 @@ def upgrade() -> None:
     )
     op.execute("CREATE INDEX idx_agent_runs_case_id ON agent_runs (case_id, started_at DESC)")
     op.execute("CREATE INDEX idx_agent_runs_status ON agent_runs (run_status)")
+    op.execute("CREATE INDEX idx_agent_runs_resumed_from ON agent_runs (resumed_from_run_id)")
 
     # ------------------------------------------------------------------
     # 17. agent_tool_calls (12-tool allowlist + BLOCKED audit logging)
@@ -677,7 +678,6 @@ def upgrade() -> None:
                                     'ORIGIN_MISMATCH',
                                     'INCOTERMS_SURCHARGE',
                                     'OCR_UNCERTAIN',
-                                    'SUPPLIER_QUOTE_OVERDUE',
                                     'OTHER'
                                 )),
             target_case_item_id BIGINT REFERENCES rfq_case_items(id) ON DELETE CASCADE,

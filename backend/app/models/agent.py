@@ -46,17 +46,23 @@ class AgentRun(Base):
         CheckConstraint(
             "stop_reason IS NULL OR stop_reason IN ("
             "'NEEDS_CLARIFICATION', 'WAITING_SUPPLIER_QUOTES', "
-            "'QUOTATION_PENDING_APPROVAL', 'MAX_STEPS_REACHED', 'COMPLETED', 'ERROR')",
+            "'QUOTATION_CREATED', 'MAX_STEPS_REACHED', 'COMPLETED', 'ERROR')",
             name="agent_runs_stop_reason_check",
         ),
         Index("idx_agent_runs_case_id", "case_id", desc("started_at")),
         Index("idx_agent_runs_status", "run_status"),
+        Index("idx_agent_runs_resumed_from", "resumed_from_run_id"),
     )
 
     id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
     case_id: Mapped[int | None] = mapped_column(
         BigInteger,
         ForeignKey("rfq_cases.id", ondelete="CASCADE"),
+        nullable=True,
+    )
+    resumed_from_run_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("agent_runs.id", ondelete="SET NULL"),
         nullable=True,
     )
     triggered_by: Mapped[int | None] = mapped_column(
@@ -158,8 +164,7 @@ class PendingClarification(Base):
         CheckConstraint(
             "clarification_type IN ("
             "'NEW_CUSTOMER', 'PRODUCT_MISMATCH', 'UNREGISTERED_PRICE_OR_SUPPLIER', "
-            "'ORIGIN_MISMATCH', 'INCOTERMS_SURCHARGE', 'OCR_UNCERTAIN', "
-            "'SUPPLIER_QUOTE_OVERDUE', 'OTHER')",
+            "'ORIGIN_MISMATCH', 'INCOTERMS_SURCHARGE', 'OCR_UNCERTAIN', 'OTHER')",
             name="pending_clarifications_type_check",
         ),
         CheckConstraint(

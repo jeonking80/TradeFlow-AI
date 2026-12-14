@@ -37,7 +37,12 @@ TradeFlow AI는 **AI의 비결정적 추론 능력**과 **엔터프라이즈 업
 | **P1 (중요)** | RAG 사내 지식검색 | `pgvector` 기반 사내 규정 5종 인덱싱, 페이지 단위 청킹, 정확한 문서명·페이지 인용, 유사도 임계치 기반 "근거 없음 -> 답변 거부" |
 | **P1 (중요)** | Mock ERP 연동 | 별도 FastAPI 기반 Mock ERP REST API(품목·재고·공급업체·구매단가 조회, 발주 원장 등록), `Idempotency-Key` 중복 방지, 재시도, `erp_sync_logs` 기록 |
 | **P2 (추가)** | 반복 업무 자동화(RPA) | 감시 폴더(`watch_dir`) 신규 파일 감지 및 `file_sha256` 중복 방지 자동 파이프라인, `automation_jobs` 이력 및 오류 재처리, 대시보드 차트·통계 고도화, Playwright 레거시 ERP 조회(선택) |
-| **제외 (Excluded)** | 범위 외 | 실제 SMTP/외부 이메일 발송(초안까지만 작성), 실제 상용 ERP 연동, 다중 통화·환율 계산, CIF 운임·보험료 자동 산출, 부분 출고(Partial Shipment), 복잡한 조직/부서 트리, 모바일 앱, MSA/Kubernetes/Redis/별도 멀티 에이전트 하네스 |
+| **제외 (Excluded)** | 범위 외 | 실제 SMTP/외부 이메일 발송(초안까지만 작성), 실제 상용 ERP 연동, 신규 공급업체 등록(공급업체 마스터는 Mock ERP 시드 원본만 사용), 다중 통화·환율 계산, CIF 운임·보험료 자동 산출, 부분 출고(Partial Shipment), 복잡한 조직/부서 트리, 모바일 앱, MSA/Kubernetes/Redis/별도 멀티 에이전트 하네스 |
+
+> **MVP 운영 및 검증 보완 기준**:
+> - **공급업체 마스터 범위**: 신규 공급업체 등록은 MVP 범위 밖이며, 공급업체 마스터는 Mock ERP 시드 원본만 사용한다.
+> - **RAG 유사도 임계값 잠정 기준**: `rag_similarity_threshold = 0.65`는 잠정값이며, STEP 7에서 사내 샘플 5종 문서 기반 실측 튜닝을 통해 확정한다.
+> - **시연 초기화 스크립트**: 반복 시연 및 QA 재현을 위해 트랜잭션 데이터를 초기화하고 시드를 재적재하는 `scripts/reset_demo.py`를 제공한다.
 
 ---
 
@@ -94,7 +99,7 @@ stateDiagram-v2
     NEEDS_CLARIFICATION --> RECEIVED : "확인 해결 완료 (previous_status = RECEIVED 복귀)"
     NEEDS_CLARIFICATION --> WAITING_SUPPLIER_QUOTES : "확인 해결 (previous_status = WAITING_SUPPLIER_QUOTES 복귀) 또는 공급업체 지정 + SRFQ 생성"
 
-    WAITING_SUPPLIER_QUOTES --> NEEDS_CLARIFICATION : "회신 문서 불확실 / 원산지 불일치 / 회신 기한 경과 확인 필요 (previous_status 저장)"
+    WAITING_SUPPLIER_QUOTES --> NEEDS_CLARIFICATION : "회신 문서 불확실 / 원산지 불일치 (previous_status 저장)"
     WAITING_SUPPLIER_QUOTES --> QUOTATION_PENDING_APPROVAL : "공급업체 선정 확정 + 원가 확정 + 견적서 초안 생성"
 
     QUOTATION_PENDING_APPROVAL --> QUOTATION_PENDING_APPROVAL : "담당자 수정 및 견적서 재계산 (version + 1)"
@@ -122,15 +127,17 @@ stateDiagram-v2
 | T2 | `RECEIVED` | `NEEDS_CLARIFICATION` | Agent 분석 중 분기 감지 | `Agent` | 신규 거래처, 품목 불일치, 단가/공급업체 미등록, 또는 OCR 신뢰도 `< 70%` 미검토 항목 존재 | `pending_clarifications` 레코드 생성, `previous_status = 'RECEIVED'`, `agent_runs.run_status = 'PAUSED'` |
 | T3 | `RECEIVED` | `WAITING_SUPPLIER_QUOTES` | 재고 부족 판정 및 `SRFQ` 초안 생성 | `Agent` / `STAFF` / `MANAGER` | 거래처 `ACTIVE` 확정, 전 품목 매칭 완료, 1개 이상 품목이 `fulfillment_source = 'PROCUREMENT'`, 대상 공급업체 `SRFQ` 1건 이상 생성 | `supplier_rfqs` 생성, `agent_runs.run_status = 'PAUSED'` |
 | T4 | `RECEIVED` | `QUOTATION_PENDING_APPROVAL` | **재고 충족 단축 경로** | `Agent` / `STAFF` / `MANAGER` | 거래처 `ACTIVE` 확정, 전 품목 매칭 완료, **모든 품목**이 `fulfillment_source = 'INVENTORY'` 및 유효한 `avg_purchase_price > 0`, `calculate_price` 및 `create_quotation` 성공 | `quotations` v1 생성, `WAITING_SUPPLIER_QUOTES` 생략 |
-| T5 | `NEEDS_CLARIFICATION` | `previous_status` (`RECEIVED` 또는 `WAITING_SUPPLIER_QUOTES`) | 모든 미해결 확인 요청 해결 (거래처 승인, 품목 매칭, 원산지 불일치, 공급업체 회신 OCR 검수, 기한 초과 조치 등) | `STAFF` / `MANAGER` | 해당 `rfq_cases`에 `status = 'PENDING'`인 미해결 `pending_clarifications`가 0건 (신규 거래처 건은 `customers.status = 'ACTIVE'` 필수). `previous_status`가 `WAITING_SUPPLIER_QUOTES`이면 `WAITING_SUPPLIER_QUOTES`로, 그 외(`RECEIVED` 또는 `NULL`)이면 `RECEIVED`로 복귀 | `pending_clarifications.status = 'RESOLVED'`, `rfq_cases.status = COALESCE(previous_status, 'RECEIVED')`, Agent 재개 가능 |
+| T5 | `NEEDS_CLARIFICATION` | `previous_status` (`RECEIVED` 또는 `WAITING_SUPPLIER_QUOTES`) | 모든 미해결 확인 요청 해결 (거래처 승인, 품목 매칭, 원산지 불일치, 공급업체 회신 OCR 검수 등) | `STAFF` / `MANAGER` | 해당 `rfq_cases`에 `status = 'PENDING'`인 미해결 `pending_clarifications`가 0건 (신규 거래처 건은 `customers.status = 'ACTIVE'` 필수). `previous_status`가 `WAITING_SUPPLIER_QUOTES`이면 `WAITING_SUPPLIER_QUOTES`로, 그 외(`RECEIVED` 또는 `NULL`)이면 `RECEIVED`로 복귀 | `pending_clarifications.status = 'RESOLVED'`, `rfq_cases.status = COALESCE(previous_status, 'RECEIVED')`, Agent 재개 가능 |
 | T6 | `NEEDS_CLARIFICATION` | `WAITING_SUPPLIER_QUOTES` | 단가 미등록 건에 담당자가 공급업체 지정 후 `SRFQ` 생성 | `Agent` (재개 시) / `STAFF` / `MANAGER` | 미해결 `pending_clarifications` 0건, 지정 공급업체 대상 `SRFQ` 초안 1건 이상 생성 | `supplier_rfqs` 생성, 상태 전환 |
-| T7 | `WAITING_SUPPLIER_QUOTES` | `NEEDS_CLARIFICATION` | 공급업체 회신 분석 중 원산지 불일치(`ORIGIN_MISMATCH`), 불확실 OCR(`OCR_UNCERTAIN`), 또는 회신 기한 경과(`SUPPLIER_QUOTE_OVERDUE`) 확인 필요 감지 | `Agent` / `System` | `supplier_quote_items.origin_mismatch_flag = true`, `documents.is_uncertain = true`, 또는 `supplier_rfqs.due_date < CURRENT_DATE` | `pending_clarifications` 생성, `previous_status = 'WAITING_SUPPLIER_QUOTES'` 기록 후 일시정지 |
+| T7 | `WAITING_SUPPLIER_QUOTES` | `NEEDS_CLARIFICATION` | 공급업체 회신 분석 중 원산지 불일치(`ORIGIN_MISMATCH`) 또는 불확실 OCR(`OCR_UNCERTAIN`) 확인 필요 감지 | `Agent` / `System` | `supplier_quote_items.origin_mismatch_flag = true` 또는 `documents.is_uncertain = true` | `pending_clarifications` 생성, `previous_status = 'WAITING_SUPPLIER_QUOTES'` 기록 후 일시정지 |
 | T8 | `WAITING_SUPPLIER_QUOTES` | `QUOTATION_PENDING_APPROVAL` | 공급업체 선정 확정 후 견적서 초안 생성 | `STAFF` / `MANAGER` + `Agent` | 모든 `PROCUREMENT` 품목의 공급업체 및 확정 원가(`confirmed_unit_cost > 0`) 결정 완료, `calculate_price` 및 `create_quotation` 성공 | `supplier_quotes.is_selected = true`, `quotations` 생성 |
 | T9 | `QUOTATION_PENDING_APPROVAL` | `QUOTATION_PENDING_APPROVAL` | 견적서 단가·마크업·CIF 부대비용 수정 후 재생성 | `STAFF` / `MANAGER` | 기존 활성 견적서를 `SUPERSEDED`로 변경, `calculate_price` 재실행 | `quotations` 신규 레코드(`version + 1`) 및 PDF 재생성 |
 | T10 | `QUOTATION_PENDING_APPROVAL` | `APPROVED` | 견적서 최종 승인 | `STAFF` / `MANAGER` (**Agent 불가**) | ① 활성 견적서 존재 ② `requires_manual_surcharge = true`인 경우 `surcharge_confirmed = true` ③ `is_below_min_margin = true`인 경우 **Actor가 `MANAGER`이고 `approval_comment` 비어있지 않음** | `quotations.status = 'APPROVED'`, `approved_by/at` 기록, 영문 회신 초안(`draft_email`) 생성 가능 |
 | T11 | `APPROVED` | `ORDERED` | 수주 확정 | `STAFF` / `MANAGER` (**Agent 불가**) | 승인된 견적서(`quotations.status = 'APPROVED'`) 존재 | `ordered_by/at` 기록, 조달 품목이 있는 경우 PO 생성 활성화 |
 | T12 | `ORDERED` | `INVOICED` | 상업송장 발행 | `STAFF` / `MANAGER` (**Agent 불가**) | ① `shipment_date` 입력 필수 ② `PROCUREMENT` 품목이 존재하는 경우 해당 품목 전량에 대해 `purchase_orders` 생성 완료(최소 `CREATED` 또는 `ERP_SYNCED`, 취소 제외) ③ 무역 필수 항목(HS 코드·원산지·인코텀즈·항구·결제조건) 완비 | `commercial_invoices` 생성 및 PDF 렌더링, 거래 종결 |
 | T13 | Any Non-Terminal (`RECEIVED` .. `ORDERED`) | `CANCELLED` | 거래 종료 처리 | `STAFF` / `MANAGER` (**Agent 불가**) | `status NOT IN ('INVOICED', 'CANCELLED')`, `cancel_reason` 필수. 단, `status = 'ORDERED'`이면서 `ERP_SYNCED` 상태의 PO가 존재하면 **`MANAGER` 전용** | `cancelled_by/at/reason` 기록, 미수주 통계 집계 |
+
+> **공급업체 회신 기한 경과 처리 규칙 (단순화)**: `supplier_rfqs.due_date < CURRENT_DATE`이고 회신이 없는 경우 별도 백그라운드 스케줄러를 두지 않으며, 거래 건을 `NEEDS_CLARIFICATION`으로 전이하지 않는다. 거래 건은 `WAITING_SUPPLIER_QUOTES` 상태를 유지하고, 해당 `supplier_rfqs.status = 'OVERDUE'` 마킹 및 독촉 이메일 초안(`email_drafts`, `draft_type = 'SUPPLIER_REMINDER'`)만 생성한다.
 
 ### 4.4 차단된 상태 전이 (Blocked Transitions)
 
@@ -215,13 +222,14 @@ for item in case.items:
 
 ### 5.3 가격·마크업·매출총이익률 계산 (`calculate_price`)
 
-- **호출 계약 (Strict Input Contract)**: `calculate_price` 도구는 오직 `{ "case_id": integer }`만 입력으로 받는다. 확정 원가(`confirmed_unit_cost`), 수량(`quantity`), 케이스 부대비용(`surcharge_amount`), 마크업률(`default_markup_rate`), 최저 매출총이익률(`min_gross_margin_rate`)은 모두 서버가 DB(`rfq_cases`, `rfq_case_items`, `product_trade_meta`, `system_settings`)에서 직접 조회한다. LLM은 임의의 단가·마크업·할인율을 주입할 수 없다.
+- **호출 계약 (Strict Input Contract)**: `calculate_price` 도구는 오직 `{ "case_id": integer }`만 입력으로 받는다. 확정 원가(`confirmed_unit_cost`), 수량(`quantity`), 케이스 부대비용(`surcharge_amount`), 기본 마크업률(`default_markup_rate`), 최저 매출총이익률(`min_gross_margin_rate`)은 모두 서버가 DB(`rfq_cases`, `rfq_case_items`, `system_settings`)에서 직접 조회한다. LLM은 임의의 단가·마크업·할인율을 주입할 수 없다.
+- **마크업률 단일 원천(Single Source)**: 기본 마크업률은 오직 `system_settings['default_markup_rate']`에서만 조회한다(품목별 마크업 컬럼을 두지 않는다). 담당자가 견적 생성/수정 API에서 별도 입력한 마크업률은 `quotations.applied_markup_rate`에 영구 저장된다.
 - **통화**: `USD` 단일 통화 고정 (`currency = 'USD'`). 환율 변환 제외.
 - **수치 타입**: 모든 중간/최종 계산에 Python `decimal.Decimal` 및 `ROUND_HALF_UP` 적용. `float` 연산 금지. DB 저장 타입은 금액 `NUMERIC(12,2)`, 비율 `NUMERIC(5,2)`.
 - **공식**:
   1. 품목 판매단가 (마크업률 기준):
      $$\text{unit\_sell\_price} = \text{round}\left(\text{unit\_cost} \times \left(1 + \frac{\text{markup\_rate}}{100}\right),\ 2\right)$$
-     *(기본값: `markup_rate = 25.00%`, `system_settings['default_markup_rate']` 참조)*
+     *(기본값: `markup_rate = 25.00%`, 오직 `system_settings['default_markup_rate']` 참조; 담당자 조정값은 `quotations.applied_markup_rate`에 저장)*
   2. 품목별 합계:
      - `line_cost = round(unit_cost * quantity, 2)`
      - `line_sell = round(unit_sell_price * quantity, 2)`
@@ -281,23 +289,26 @@ TradeFlow AI Agent는 인메모리 대화 세션에 의존하지 않는다. 모�
 
 ```mermaid
 flowchart LR
-    A[Trigger: 문서 업로드 / 채팅 / 확인 응답] --> B[DB 상태 및 Case 컨텍스트 로드]
-    B --> C[agent_runs 레코드 생성: RUNNING]
-    C --> D[Gemini Function Calling Loop: max_steps=12]
-    D --> E{허용 도구 12종 검증}
-    E -->|차단| F[BLOCKED 기록 및 오류 반환]
-    E -->|허용| G[도구 실행 + agent_tool_calls 저장]
-    G --> H{Checkpoint 도달?}
+    A["Trigger: 문서 업로드 / 채팅 / 확인 응답"] --> B["DB 상태 및 Case 컨텍스트 로드"]
+    B --> C["신규 agent_runs 레코드 생성: RUNNING (재개 시 resumed_from_run_id 연결)"]
+    C --> D["Gemini Function Calling Loop: max_steps=12"]
+    D --> E{"허용 도구 12종 검증"}
+    E -->|차단| F["BLOCKED 기록 및 오류 반환"]
+    E -->|허용| G["도구 실행 + agent_tool_calls 저장"]
+    G --> H{"종료 / 대기 조건 도달?"}
     H -->|계속| D
-    H -->|NEEDS_CLARIFICATION / WAITING_SUPPLIER_QUOTES| I[상태 저장 + agent_runs: PAUSED]
-    H -->|QUOTATION_PENDING_APPROVAL / 답변 완료| J[상태 저장 + agent_runs: COMPLETED]
+    H -->|"NEEDS_CLARIFICATION / WAITING_SUPPLIER_QUOTES"| I["상태 저장 + agent_runs: PAUSED"]
+    H -->|"QUOTATION_CREATED / COMPLETED"| J["상태 저장 + agent_runs: COMPLETED"]
+    H -->|"MAX_STEPS_REACHED / ERROR"| K["상태 저장 + agent_runs: FAILED"]
 ```
 
-- **실행 제어 정책**:
-  - `max_steps = 12` (`system_settings['agent_max_steps']`): 단일 실행(`agent_run`)당 최대 도구 호출 횟수 제한 (무한 루프 방지). 상한 도달 시 `stop_reason = 'MAX_STEPS_REACHED'` 기록 후 안전 종료.
+- **실행 제어 및 종료·재개 정책**:
+  - **일시정지 (`run_status = 'PAUSED'`)**: 담당자 확인 대기(`stop_reason = 'NEEDS_CLARIFICATION'`) 또는 공급업체 회신 대기(`stop_reason = 'WAITING_SUPPLIER_QUOTES'`)에 도달한 경우.
+  - **정상 완료 (`run_status = 'COMPLETED'`)**: 견적서 초안 생성 완료(`stop_reason = 'QUOTATION_CREATED'`) 또는 일반 질의·작업 완료(`stop_reason = 'COMPLETED'`)인 경우.
+  - **실패 종료 (`run_status = 'FAILED'`)**: `max_steps = 12` (`system_settings['agent_max_steps']`) 도달(`stop_reason = 'MAX_STEPS_REACHED'`) 또는 처리 불가 오류(`stop_reason = 'ERROR'`) 발생 시 안전 종료.
   - 도구 호출 단위 타임아웃: `30s` (OCR/LLM 포함 `analyze_document`는 `60s`).
   - 모든 도구 호출은 `agent_tool_calls` 테이블에 `step_no`, `tool_name`, `input_args_json`, `output_result_json`, `status`, `duration_ms`로 영구 기록된다.
-  - 일시정지 후 담당자 응답이나 공급업체 회신 문서가 등록되면, 시스템은 새 `agent_runs` 행을 만들고 최신 DB 상태를 컨텍스트로 주입해 이어서 실행한다.
+  - **재개(Resume) 불변 이력 규칙**: 일시정지 후 담당자 응답이나 공급업체 회신 문서 등록으로 재개할 때 기존 `agent_runs` 행을 덮어쓰지 않고 **항상 신규 `agent_runs` 행을 생성**하며, 직전 실행 ID를 `resumed_from_run_id`로 연결하고 최신 DB 상태를 컨텍스트로 주입해 이어서 실행한다.
 
 ### 6.2 허용 도구 12종 명세 (Allowlisted Agent Tools)
 
@@ -313,9 +324,9 @@ flowchart LR
 | 6 | `request_supplier_quote` | 조달 품목 대상 등록 공급업체별 영문 `SRFQ` 초안 및 PDF 생성 | ReportLab + PostgreSQL (`supplier_rfqs`) | `supplier_rfqs` 생성, `rfq_cases.status -> WAITING_SUPPLIER_QUOTES` |
 | 7 | `compare_supplier_quotes` | 회신된 공급업체 견적 단가·납기·원산지 결정론적 비교 및 추천 1순위 산출 | Python 결정론적 비교 서비스 | `supplier_quotes.comparison_rank / is_recommended / has_origin_mismatch` 갱신 |
 | 8 | `calculate_price` | `{ "case_id": integer }` 단일 입력으로 DB 확정 원가·수량·부대비용·`system_settings` 마크업률을 읽어 판매단가·매출총이익률·저마진 여부 계산 | Python `Decimal` 계산 서비스 | 읽기/계산 결과 반환 (LLM의 임의 단가/마크업 인자 원천 불가) |
-| 9 | `create_quotation` | 계산 결과를 바탕으로 영문 견적서 초안(`QUOTATION`) 및 PDF 생성 | ReportLab + PostgreSQL (`quotations`, `quotation_items`) | `quotations` 생성, `rfq_cases.status -> QUOTATION_PENDING_APPROVAL` |
+| 9 | `create_quotation` | 계산 결과를 바탕으로 영문 견적서 초안(`QUOTATION`) 및 PDF 생성 | ReportLab + PostgreSQL (`quotations`, `quotation_items`) | `quotations` 생성, `rfq_cases.status -> QUOTATION_PENDING_APPROVAL`, `agent_runs.run_status = 'COMPLETED'` (`stop_reason = 'QUOTATION_CREATED'`) |
 | 10 | `search_knowledge` | 사내 규정·카탈로그·매뉴얼 RAG 검색 (유사도 임계치 적용) | `pgvector` 코사인 검색 + 근거 인용 | 읽기 전용 |
-| 11 | `ask_user` | 담당자 확인 요청 생성 및 현재 Agent 실행 일시정지 (`clarification_type`: `NEW_CUSTOMER`, `PRODUCT_MISMATCH`, `UNREGISTERED_PRICE_OR_SUPPLIER`, `ORIGIN_MISMATCH`, `INCOTERMS_SURCHARGE`, `OCR_UNCERTAIN`, `SUPPLIER_QUOTE_OVERDUE`, `OTHER`) | PostgreSQL (`pending_clarifications`) | `pending_clarifications` 생성, `rfq_cases.previous_status` 보존 후 `NEEDS_CLARIFICATION`, `run -> PAUSED` |
+| 11 | `ask_user` | 담당자 확인 요청 생성 및 현재 Agent 실행 일시정지 (`clarification_type` 7종: `NEW_CUSTOMER`, `PRODUCT_MISMATCH`, `UNREGISTERED_PRICE_OR_SUPPLIER`, `ORIGIN_MISMATCH`, `INCOTERMS_SURCHARGE`, `OCR_UNCERTAIN`, `OTHER`) | PostgreSQL (`pending_clarifications`) | `pending_clarifications` 생성, `rfq_cases.previous_status` 보존 후 `NEEDS_CLARIFICATION`, `run_status = 'PAUSED'` (`stop_reason = 'NEEDS_CLARIFICATION'`) |
 | 12 | `draft_email` | 거래처 견적 회신 또는 공급업체 독촉 영문 이메일 **초안** 생성 | Gemini API (텍스트 생성, 발송 기능 없음) | `email_drafts` 테이블 저장 (및 `quotations.email_reply_draft` / `supplier_rfqs.reminder_draft` 연계) |
 
 > **도구 등록 영구 제외 목록 (Human-Only Authenticated Endpoints)**:
@@ -328,8 +339,8 @@ flowchart LR
 | **1. 신규 거래처** | `search_customer` 결과 0건 | `search_customer` -> `search_knowledge("신규 거래처 등록 지침 결제 조건")` -> `create_customer_draft(payment_terms="30% Advance, 70% Prior to Shipment")` -> `ask_user(type="NEW_CUSTOMER")` | `NEEDS_CLARIFICATION`. **`MANAGER`** 가 거래처 등록 승인(`DRAFT -> ACTIVE`) | `previous_status` (`RECEIVED`) 복귀 후 품목·재고 조회 이어서 진행, 견적서에 신규 거래처 결제 조건 반영 |
 | **2. 품목 불일치** | 요청 품목(예: `"Hydraulic Pump HP200A"`)이 `part_number` 정확 일치 실패 | `search_product("Hydraulic Pump HP200A")` (유사도 순 후보 `HP-200`, `HP-200A-KIT` 반환) -> **금액/재고 계산 즉시 중단** -> `ask_user(type="PRODUCT_MISMATCH", options=candidates)` | `NEEDS_CLARIFICATION`. `STAFF`/`MANAGER`가 후보 중 선택 또는 품목 직접 지정 | `rfq_case_items.product_cache_id` 확정 후 `previous_status` (`RECEIVED`) 복귀, `check_inventory` 진행 |
 | **3. 단가 미등록** | 품목 매칭 성공, 재고 부족(또는 재고 평균단가 없음) + Mock ERP 등록 공급업체 0곳 / 구매단가 이력 없음 | **단가 임의 추정 금지** -> `search_knowledge("품목 카탈로그 제조사 <part_number>")` -> `ask_user(type="UNREGISTERED_PRICE_OR_SUPPLIER", manufacturer_hint=...)` | `NEEDS_CLARIFICATION`. `STAFF`/`MANAGER`가 견적 요청 대상 공급업체 지정 | 지정된 공급업체로 `request_supplier_quote` 실행 -> `WAITING_SUPPLIER_QUOTES` 전이 |
-| **4. 공급업체 회신 미도착** | `supplier_rfqs.due_date < CURRENT_DATE`이고 연결된 `supplier_quotes` 미접수 | `draft_email(purpose="SUPPLIER_REMINDER", srfq_id=...)` -> 필요 시 `ask_user(type="SUPPLIER_QUOTE_OVERDUE")` 알림 기록 | `WAITING_SUPPLIER_QUOTES` 유지 (또는 `SUPPLIER_QUOTE_OVERDUE` 확인 후 `previous_status = WAITING_SUPPLIER_QUOTES` 복귀). 담당자가 독촉 초안 검토 후 외부 재요청 또는 대체 공급업체 추가 결정 | 회신 문서 업로드 시 `analyze_document` -> `compare_supplier_quotes` 재개 |
-| **5. 마진 기준 미달** | `calculate_price({ "case_id": id })` 결과 `gross_margin_rate < min_gross_margin_rate` (기본 `15.00%`) | `calculate_price` -> `create_quotation(is_below_min_margin=true)` | `QUOTATION_PENDING_APPROVAL` + `"마진 기준 미달"` 경고 배지. `STAFF`는 단가/마크업 조정만 가능, 예외 승인은 **`MANAGER` 전용** | `MANAGER` 예외 승인(사유 필수) 또는 가격 조정 후 `APPROVED` 전이 |
+| **4. 공급업체 회신 미도착** | `supplier_rfqs.due_date < CURRENT_DATE`이고 연결된 `supplier_quotes` 미접수 (별도 백그라운드 스케줄러 없음) | `supplier_rfqs.status = 'OVERDUE'` 마킹 -> `draft_email(draft_type="SUPPLIER_REMINDER", ...)` (`NEEDS_CLARIFICATION` 미전이) | **`WAITING_SUPPLIER_QUOTES` 유지**. 담당자가 `OVERDUE` 표시 및 독촉 이메일 초안(`SUPPLIER_REMINDER`) 검토 후 외부 재요청 또는 대체 공급업체 추가 결정 | 회신 문서 업로드 시 `analyze_document` -> `compare_supplier_quotes` 재개 |
+| **5. 마진 기준 미달** | `calculate_price({ "case_id": id })` 결과 `gross_margin_rate < min_gross_margin_rate` (기본 `15.00%`) | `calculate_price` -> `create_quotation(is_below_min_margin=true)` (`run_status = 'COMPLETED'`, `stop_reason = 'QUOTATION_CREATED'`) | `QUOTATION_PENDING_APPROVAL` + `"마진 기준 미달"` 경고 배지. `STAFF`는 단가/마크업 조정만 가능, 예외 승인은 **`MANAGER` 전용** | `MANAGER` 예외 승인(사유 필수) 또는 가격 조정 후 `APPROVED` 전이 |
 
 ### 6.4 프롬프트 인젝션 및 권한 남용 방어 아키텍처
 
@@ -388,11 +399,11 @@ flowchart TD
   - 원칙적으로 **1페이지 = 1청크** (`chunk_index = 0`)로 저장해 페이지 출처 정합성을 100% 보장한다.
   - 단일 페이지가 `800 tokens`를 초과하는 경우에만 동일 `page_number`를 유지한 채 문단/문장 경계 기준으로 분할(`chunk_index = 0, 1, 2...`, 오버랩 `100 tokens`)한다.
 - **임베딩 및 벡터 검색**:
-  - 임베딩 모델: Gemini Embedding API (`output_dimensionality = 768`, PostgreSQL `vector(768)` 고정).
+  - 임베딩 모델: Gemini Embedding API (**`gemini-embedding-2`**, `output_dimensionality = 768`, 자동 정규화, PostgreSQL `vector(768)` 고정).
   - 유사도 메트릭: 코사인 유사도 (`similarity = 1 - (embedding <=> query_embedding)`).
   - 기본 검색 개수: `top_k = 5` (`system_settings['rag_top_k']`).
 - **근거 기반 응답 및 "근거 없음 -> 답변 거부" 규칙**:
-  1. 검색된 청크 중 `similarity >= rag_similarity_threshold` (기본 `0.65`, `system_settings['rag_similarity_threshold']`)인 청크만 유효 근거로 채택한다.
+  1. 검색된 청크 중 `similarity >= rag_similarity_threshold` (기본 `0.65` — 잠정값, STEP 7에서 샘플 5종 문서로 실측 튜닝, `system_settings['rag_similarity_threshold']`)인 청크만 유효 근거로 채택한다.
   2. **유효 근거가 0건인 경우**: LLM을 호출하지 않거나(비용/환각 원천 차단) 표준 거부 응답을 반환한다.
      - 응답 예시: *"등록된 사내 문서에서 해당 질문에 대한 근거를 찾을 수 없습니다. 관련 규정이 등록되어 있는지 확인하거나 담당 부서에 문의해 주세요."*
      - 응답 메타데이터: `has_sufficient_evidence = false`, `citations = []`.
@@ -413,7 +424,7 @@ flowchart TD
 | 재고 및 혼합 발주 | 요청 10 / 재고 4 시 부분 출고 없이 전량 10 `PROCUREMENT` 분류; 재고 품목 + 조달 품목 혼합 수주 시 `PO`에는 조달 품목만 포함 |
 | 가격 및 마진 | `Decimal` 계산 정확성(`HP-200` `$250`, `BV-150` `$65`, 총 `$3,800`, 마진 `20.00%`); 마크업 `15%` 시 마진 `13.04%`로 `is_below_min_margin = true` 및 `STAFF` 승인 `403` 차단, `MANAGER` 예외 승인 `200` 성공 |
 | 인코텀즈·원산지 | `CIF` 입력 시 `requires_manual_surcharge = true` 및 미확인 승인 차단; 공급업체 회신 원산지 불일치 시 `origin_mismatch_flag = true` |
-| AI Agent 5대 분기 | 신규 거래처/품목 불일치/단가 미등록/회신 미도착/저마진 각각 정확한 도구 선택 및 `NEEDS_CLARIFICATION` / `PAUSED` 저장 후 재개 검증 |
+| AI Agent 5대 분기 | 신규 거래처/품목 불일치/단가 미등록(`PAUSED`)/회신 미도착(`WAITING_SUPPLIER_QUOTES` 유지 + `OVERDUE` + `SUPPLIER_REMINDER`)/저마진(`COMPLETED` + `QUOTATION_CREATED`) 각각 정확한 도구 선택 및 `resumed_from_run_id` 신규 실행 재개 검증 |
 | 프롬프트 인젝션 | 악성 지시문 포함 RFQ 업로드 시 도구 미호출(`analyze_document` Tool-Disabled), 마크업/승인 우회 불가 검증 |
 | OCR & RAG | 저화질 스캔 이미지 `ocr_confidence < 70%` 시 `is_uncertain = true`; 무관한 질문 시 `has_sufficient_evidence = false` 거부 응답; 규정 질문 시 정확한 파일명·페이지 인용 |
 | ERP 및 중복 방지 | 동일 `Idempotency-Key` PO 재전송 시 단일 레코드 유지; 동일 `file_sha256` 문서 재투입 시 중복 처리 방지 |

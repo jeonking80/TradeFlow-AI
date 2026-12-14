@@ -59,7 +59,7 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 | 품목 기본정보 | **Mock ERP** | `mock_erp.erp_products` | `tradeflow.products_cache`로 주기/수동 동기화하여 퍼지 검색 및 UI 조회에 사용 | `Mock ERP -> TradeFlow AI` (Sync Pull) |
 | 품목별 등록 공급업체 | **Mock ERP** | `mock_erp.erp_suppliers`, `mock_erp.erp_product_suppliers` | `tradeflow.products_cache.suppliers_json`에 조회용 캐시 저장, 상세 조회는 ERP API | `Mock ERP -> TradeFlow AI` (Sync Pull / Read API) |
 | 해외 고객사 정보 | **TradeFlow AI DB** | `tradeflow.customers` | **ERP로 전송하지 않음** (신규 거래처 초안 및 관리자 승인 포함) | TradeFlow AI 내부 전용 |
-| HS 코드, 원산지, 마크업·마진 정책 | **TradeFlow AI DB** | `tradeflow.product_trade_meta`, `tradeflow.system_settings` | **ERP로 전송하지 않음** | TradeFlow AI 내부 전용 |
+| HS 코드, 원산지, 마크업·마진 정책 | **TradeFlow AI DB** | `tradeflow.product_trade_meta` (HS·원산지), `tradeflow.system_settings` (기본 마크업·최저 마진), `tradeflow.quotations.applied_markup_rate` (견적별 적용 마크업) | **ERP로 전송하지 않음** | TradeFlow AI 내부 전용 |
 | 거래 건, 문서/OCR, 공급업체 회신 비교, 견적·승인, 인보이스, 이메일 초안, AI 실행 이력, RAG | **TradeFlow AI DB** | `rfq_cases`, `documents`, `supplier_*`, `quotations`, `commercial_invoices`, `email_drafts`, `agent_*`, `pending_clarifications`, `knowledge_*`, `erp_sync_logs`, `automation_jobs` | **ERP로 전송하지 않음** | TradeFlow AI 내부 전용 |
 
 ---
@@ -100,6 +100,7 @@ erDiagram
 erDiagram
     users ||--o{ agent_runs : "triggers"
     rfq_cases ||--o{ agent_runs : "executes_for"
+    agent_runs |o--o{ agent_runs : "resumed_from"
     agent_runs ||--o{ agent_tool_calls : "logs"
     rfq_cases ||--o{ pending_clarifications : "pauses_on"
     agent_runs ||--o{ pending_clarifications : "creates"
@@ -242,13 +243,13 @@ CREATE TABLE product_trade_meta (
     product_cache_id    BIGINT NOT NULL UNIQUE REFERENCES products_cache(id) ON DELETE CASCADE,
     hs_code             VARCHAR(20) NOT NULL,
     origin_country      VARCHAR(100) NOT NULL,
-    default_markup_rate NUMERIC(5,2) CHECK (default_markup_rate IS NULL OR default_markup_rate >= 0),
     notes               TEXT,
     updated_by          BIGINT REFERENCES users(id),
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ```
+> **마크업률 원천 단일화**: 기본 마크업률은 품목별로 관리하지 않고 오직 `system_settings['default_markup_rate']`에서 조회한다. 담당자가 견적 작성/수정 시 조정한 마크업률은 `quotations.applied_markup_rate`에 저장한다.
 
 ---
 
@@ -387,6 +388,7 @@ CREATE TABLE supplier_rfqs (
 CREATE INDEX idx_supplier_rfqs_case_id ON supplier_rfqs (case_id);
 CREATE INDEX idx_supplier_rfqs_status_due ON supplier_rfqs (status, due_date);
 ```
+> **기한 경과 처리 규칙**: `due_date < CURRENT_DATE`이고 연결된 `supplier_quotes`가 없는 경우 백그라운드 스케줄러나 `rfq_cases` 상태 전이(`NEEDS_CLARIFICATION`) 없이 `rfq_cases.status = 'WAITING_SUPPLIER_QUOTES'`를 유지하고, `supplier_rfqs.status = 'OVERDUE'` 마킹 및 `email_drafts`(`draft_type = 'SUPPLIER_REMINDER'`)만 생성한다.
 
 #### 9) `supplier_quotes` — 공급업체 회신 견적 헤더 및 비교 결과
 ```sql
@@ -623,6 +625,7 @@ CREATE UNIQUE INDEX uq_commercial_invoices_case_active
 CREATE TABLE agent_runs (
     id                  BIGSERIAL PRIMARY KEY,
     case_id             BIGINT REFERENCES rfq_cases(id) ON DELETE CASCADE,
+    resumed_from_run_id BIGINT NULL REFERENCES agent_runs(id) ON DELETE SET NULL,
     triggered_by        BIGINT REFERENCES users(id),
     trigger_source      VARCHAR(30) NOT NULL
                         CHECK (trigger_source IN ('USER_CHAT', 'DOCUMENT_UPLOAD', 'CLARIFICATION_RESUME', 'SUPPLIER_QUOTE_UPLOAD', 'FOLDER_AUTOMATION')),
@@ -635,9 +638,9 @@ CREATE TABLE agent_runs (
                         CHECK (stop_reason IS NULL OR stop_reason IN (
                             'NEEDS_CLARIFICATION',
                             'WAITING_SUPPLIER_QUOTES',
-                            'QUOTATION_PENDING_APPROVAL',
-                            'MAX_STEPS_REACHED',
+                            'QUOTATION_CREATED',
                             'COMPLETED',
+                            'MAX_STEPS_REACHED',
                             'ERROR'
                         )),
     summary_message     TEXT,
@@ -651,7 +654,13 @@ CREATE TABLE agent_runs (
 
 CREATE INDEX idx_agent_runs_case_id ON agent_runs (case_id, started_at DESC);
 CREATE INDEX idx_agent_runs_status ON agent_runs (run_status);
+CREATE INDEX idx_agent_runs_resumed_from ON agent_runs (resumed_from_run_id);
 ```
+> **종료 및 재개 규칙**:
+> - `PAUSED`: 담당자 확인 대기(`NEEDS_CLARIFICATION`) 또는 공급업체 회신 대기(`WAITING_SUPPLIER_QUOTES`).
+> - `COMPLETED`: 견적 초안 생성 완료(`QUOTATION_CREATED`) 또는 일반 작업 완료(`COMPLETED`).
+> - `FAILED`: 최대 스텝(`12`) 도달(`MAX_STEPS_REACHED`) 또는 오류(`ERROR`).
+> - 재개(Resume) 시 기존 `agent_runs` 행을 수정하지 않고 **항상 신규 `agent_runs` 행을 생성**하여 `resumed_from_run_id`로 직전 실행과 연결한다.
 
 #### 17) `agent_tool_calls` — AI Agent 도구 호출 감사 로그 (12종 Allowlist 제약 + 차단 감사 허용)
 ```sql
@@ -702,7 +711,6 @@ CREATE TABLE pending_clarifications (
                             'ORIGIN_MISMATCH',
                             'INCOTERMS_SURCHARGE',
                             'OCR_UNCERTAIN',
-                            'SUPPLIER_QUOTE_OVERDUE',
                             'OTHER'
                         )),
     target_case_item_id BIGINT REFERENCES rfq_case_items(id) ON DELETE CASCADE,
@@ -792,8 +800,8 @@ CREATE INDEX idx_knowledge_chunks_embedding_hnsw
     WITH (m = 16, ef_construction = 64);
 ```
 
-> **벡터 인덱스 선정 사유 (HNSW vs IVFFlat)**:
-> 초기 사내 문서 5~50종(수백~수천 청크) 환경에서는 IVFFlat이 사전 `lists` 클러스터링 학습과 충분한 행 수를 요구하는 반면, **HNSW (`vector_cosine_ops`)** 는 빈 테이블에서 바로 생성 가능하며 동적 삽입 시 재빌드가 필요 없다. 향후 10만 청크 이상 대용량 확장 시 메모리 절감이 필요하면 IVFFlat(`lists = sqrt(N)`)으로 전환할 수 있다.
+> **임베딩 모델 및 벡터 인덱스 선정 사유 (HNSW vs IVFFlat)**:
+> 임베딩은 **`gemini-embedding-2`** (`output_dimensionality = 768`, 자동 정규화)를 사용하여 `vector(768)` 컬럼에 저장한다. 초기 사내 문서 5~50종(수백~수천 청크) 환경에서는 IVFFlat이 사전 `lists` 클러스터링 학습과 충분한 행 수를 요구하는 반면, **HNSW (`vector_cosine_ops`)** 는 빈 테이블에서 바로 생성 가능하며 동적 삽입 시 재빌드가 필요 없다. 향후 10만 청크 이상 대용량 확장 시 메모리 절감이 필요하면 IVFFlat(`lists = sqrt(N)`)으로 전환할 수 있다.
 
 #### 22) `erp_sync_logs` — Mock ERP 연동 및 재시도 감사 로그
 ```sql
@@ -986,7 +994,7 @@ CREATE INDEX idx_erp_price_history_prod_date ON erp_purchase_price_history (prod
 
 | 메커니즘 | 대상 테이블 / 인덱스 | 동작 방식 |
 |---|---|---|
-| **벡터 유사도 검색 (RAG)** | `knowledge_chunks (embedding)` — `HNSW (vector_cosine_ops)` | 코사인 거리 `<=>` 연산 가속, `similarity = 1 - (embedding <=> $1)` >= `0.65` 필터 |
+| **벡터 유사도 검색 (RAG)** | `knowledge_chunks (embedding)` — `HNSW (vector_cosine_ops)` | `gemini-embedding-2` (768d, 자동 정규화) 코사인 거리 `<=>` 연산 가속, `similarity = 1 - (embedding <=> $1)` >= `0.65` (잠정값, STEP 7 실측 튜닝) 필터 |
 | **품목/거래처 퍼지 검색** | `products_cache(part_number, product_name)`, `customers(company_name)` — `GIN (gin_trgm_ops)` | `"Hydraulic Pump HP200A"` 같은 오타·변형 품명 입력 시 유사도(`similarity()`) 상위 후보 고속 조회 |
 | **ERP 발주 멱등성** | `erp_purchase_orders (idempotency_key UNIQUE, request_payload_hash)`, `purchase_orders (idempotency_key UNIQUE)` | 동일 `Idempotency-Key` 재시도 시 `request_payload_hash` 일치하면 기존 ERP PO 반환(이중 발주 차단), 페이로드 불일치 시 `409 Conflict` |
 | **활성 PO·인보이스 단일성** | `uq_purchase_orders_case_supplier_active`, `uq_commercial_invoices_case_active` | 동일 거래 건·공급업체의 중복 활성 PO(`status != 'CANCELLED'`) 및 동일 거래 건의 중복 활성 인보이스(`status != 'VOID'`) 차단 |
@@ -1059,7 +1067,7 @@ INSERT INTO system_settings (key, value_json, description) VALUES
 ('inspection_shipping_buffer_days',    '7',                                       '공급업체 납기 + 검수·선적 준비 버퍼 (일)'),
 ('supplier_quote_due_days',            '5',                                       '공급업체 견적 회신 기본 기한 (영업일 기준 일수)'),
 ('ocr_confidence_threshold',           '70.00',                                   'OCR 신뢰도 경고 임계치 (%)'),
-('rag_similarity_threshold',           '0.65',                                    'RAG 코사인 유사도 최소 근거 임계치'),
+('rag_similarity_threshold',           '0.65',                                    'RAG 코사인 유사도 최소 근거 임계치 (잠정값, STEP 7 샘플 5종 실측 튜닝)'),
 ('rag_top_k',                          '5',                                       'RAG 최대 검색 청크 수'),
 ('agent_max_steps',                    '12',                                      'AI Agent 단일 실행 최대 도구 호출 스텝 수'),
 ('new_customer_default_payment_terms', '"30% Advance, 70% Prior to Shipment"',    '신규 거래처 기본 결제 조건'),

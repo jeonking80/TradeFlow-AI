@@ -71,7 +71,31 @@ def test_all_24_tradeflow_tables_registered_in_metadata() -> None:
 
     from sqlalchemy import CHAR
 
+    from app.config import Settings
+    from app.models.enums import ClarificationType, SupplierRfqStatus
+
     for table_name in ("documents", "knowledge_documents", "automation_jobs"):
         col_type = Base.metadata.tables[table_name].c.file_sha256.type
         assert isinstance(col_type, CHAR)
         assert col_type.length == 64
+
+    # Condition 1: product_trade_meta does NOT have default_markup_rate
+    trade_meta_cols = set(Base.metadata.tables["product_trade_meta"].columns.keys())
+    assert "default_markup_rate" not in trade_meta_cols
+
+    # Condition 2: agent_runs HAS resumed_from_run_id and its index
+    agent_runs_table = Base.metadata.tables["agent_runs"]
+    assert "resumed_from_run_id" in set(agent_runs_table.columns.keys())
+    assert "idx_agent_runs_resumed_from" in {idx.name for idx in agent_runs_table.indexes}
+
+    # Condition 3: ClarificationType excludes SUPPLIER_QUOTE_OVERDUE;
+    # SupplierRfqStatus keeps OVERDUE
+    assert "SUPPLIER_QUOTE_OVERDUE" not in {member.value for member in ClarificationType}
+    assert len(ClarificationType) == 7
+    assert SupplierRfqStatus.OVERDUE == "OVERDUE"
+    assert "OVERDUE" in {member.value for member in SupplierRfqStatus}
+
+    # Embedding model default is gemini-embedding-2 (768d)
+    fresh_settings = Settings(_env_file=None)
+    assert fresh_settings.gemini_embedding_model == "gemini-embedding-2"
+    assert fresh_settings.gemini_embedding_dim == 768

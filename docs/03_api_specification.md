@@ -37,8 +37,10 @@ TradeFlow AI는 **AI 추론**, **결정론적 비즈니스 로직**, **인증된
   - 단일 통화 `USD` 고정 (환율 계산 제외).
   - DB는 금액 `NUMERIC(12,2)`, 비율 `NUMERIC(5,2)` 저장.
   - JSON 응답에서 금액·비율은 소수점 둘째 자리 고정 문자열(`"3800.00"`, `"25.00"`)로 직렬화하며, 요청 바디는 문자열·숫자 모두 허용해 서버에서 `Decimal`로 파싱한다.
-- **가격 계산 공식**:
-  - `unit_sell_price = round(unit_cost * (1 + markup_rate / 100), 2)` (기본 `default_markup_rate = 25.00`)
+- **가격 계산 공식 및 마크업률 원천**:
+  - 기본 마크업률은 오직 `system_settings['default_markup_rate']` (`25.00`)에서만 조회한다(`product_trade_meta`에는 마크업 컬럼을 두지 않음). 담당자가 견적 생성·수정 시 입력한 마크업률은 `quotations.applied_markup_rate`에 영구 저장된다.
+  - `calculate_price` 도구는 오직 `{ "case_id": integer }`만 입력으로 받는다.
+  - `unit_sell_price = round(unit_cost * (1 + markup_rate / 100), 2)`
   - `gross_margin_rate = round(((total_sell - total_cost) / total_sell) * 100, 2)` (기본 최저 기준 `min_gross_margin_rate = 15.00`)
   - `grand_total = total_sell + surcharge_amount`
   - `gross_margin_rate < min_gross_margin_rate`이면 `is_below_min_margin = true` 설정 → **`MANAGER` 승인 필수**.
@@ -119,7 +121,7 @@ TradeFlow AI는 **AI 추론**, **결정론적 비즈니스 로직**, **인증된
 | `RECEIVED` | `NEEDS_CLARIFICATION` | Agent (`ask_user`) / System | 신규 거래처, 품목 불일치, 단가/공급업체 미등록, OCR 불확실 (`previous_status = 'RECEIVED'` 저장) |
 | `RECEIVED` | `WAITING_SUPPLIER_QUOTES` | Agent / Staff | 1개 이상 품목 `fulfillment_source = 'PROCUREMENT'` → SRFQ 초안 작성 완료 |
 | `RECEIVED` | `QUOTATION_PENDING_APPROVAL` | Agent / Staff | 전 품목 `fulfillment_source = 'INVENTORY'` → 견적 초안 생성 완료 |
-| `WAITING_SUPPLIER_QUOTES` | `NEEDS_CLARIFICATION` | Agent (`ask_user`) / System | 공급업체 회신 원산지 불일치, 회신 기한 초과, 회신 OCR 불확실 (`previous_status = 'WAITING_SUPPLIER_QUOTES'` 저장) |
+| `WAITING_SUPPLIER_QUOTES` | `NEEDS_CLARIFICATION` | Agent (`ask_user`) / System | 공급업체 회신 원산지 불일치, 회신 OCR 불확실 (`previous_status = 'WAITING_SUPPLIER_QUOTES'` 저장) |
 | `NEEDS_CLARIFICATION` | `RECEIVED` 또는 `WAITING_SUPPLIER_QUOTES` (`previous_status`) | Staff 응답 | 미해결 `pending_clarifications` 모두 해소 시 **반드시 `previous_status`로 복귀** (`NEEDS_CLARIFICATION -> QUOTATION_PENDING_APPROVAL` 직접 단축 전이 금지; 복귀 후 후속 단계 진행) |
 | `WAITING_SUPPLIER_QUOTES` | `QUOTATION_PENDING_APPROVAL` | Staff 선정 + 견적 초안 생성 | 공급업체 회신 비교·선정 확정 후 견적 초안 생성 |
 | `QUOTATION_PENDING_APPROVAL` | `APPROVED` | **Human Only** (`STAFF` / `MANAGER`) | 견적 승인 (`is_below_min_margin = true`일 때 `MANAGER` 필수) |
@@ -127,6 +129,8 @@ TradeFlow AI는 **AI 추론**, **결정론적 비즈니스 로직**, **인증된
 | `APPROVED` | `ORDERED` | **Human Only** (`STAFF` / `MANAGER`) | 고객 수주 확정 처리 |
 | `ORDERED` | `INVOICED` | **Human Only** (`STAFF` / `MANAGER`) | 거래 조건 충족 후 상업송장 생성 완료 |
 | `INVOICED` 이전 모든 상태 | `CANCELLED` | **Human Only** (`STAFF` / `MANAGER`) | 담당자 종료 처리(사유 필수). 단, `ORDERED` 상태이면서 `ERP_SYNCED` 발주서가 존재하면 **`MANAGER` 전용**. `INVOICED`/`CANCELLED`에서는 전이 불가 |
+
+> **회신 기한 경과 처리 (단순화)**: `supplier_rfqs.due_date < CURRENT_DATE`이고 회신이 없는 경우 별도 백그라운드 스케줄러나 `NEEDS_CLARIFICATION` 전이를 수행하지 않는다. 거래 건은 `WAITING_SUPPLIER_QUOTES` 상태를 유지하며 `supplier_rfqs.status = 'OVERDUE'` 마킹 및 `email_drafts` (`draft_type = 'SUPPLIER_REMINDER'`) 초안만 생성한다.
 
 ---
 
@@ -481,9 +485,9 @@ TradeFlow AI는 **AI 추론**, **결정론적 비즈니스 로직**, **인증된
 | Method | Path | Role | 설명 |
 |---|---|---|---|
 | `GET` | `/api/v1/quotations` | Any Auth | 견적서 목록 조회 (`case_id`, `status`, `is_below_min_margin`) |
-| `POST` | `/api/v1/quotations` | Any Auth | 확정 원가(`INVENTORY` 평균단가 / `PROCUREMENT` 선정 공급업체 단가) 기반 결정론적 마크업 계산 후 견적 초안 생성(`QUO-2026-XXX`, `version: 1`, `status: "PENDING_APPROVAL"`), Case → `QUOTATION_PENDING_APPROVAL` |
+| `POST` | `/api/v1/quotations` | Any Auth | 확정 원가(`INVENTORY` 평균단가 / `PROCUREMENT` 선정 공급업체 단가) 기반 결정론적 마크업 계산 후 견적 초안 생성(`QUO-2026-XXX`, `version: 1`, `status: "PENDING_APPROVAL"`). `markup_rate` 생략 시 `system_settings['default_markup_rate']` 적용, 사용자 지정 시 `quotations.applied_markup_rate`에 영구 저장. Case → `QUOTATION_PENDING_APPROVAL` |
 | `GET` | `/api/v1/quotations/{quotation_id}` | Any Auth | 견적서 상세(품목별 HS 코드·원산지·원가·마크업·판매단가·부대비용·총액·마진율 포함) |
-| `PATCH` | `/api/v1/quotations/{quotation_id}` | Any Auth | **버전 생성 수정(Immutable Versioning)**: 승인 전(`DRAFT`/`PENDING_APPROVAL`/`REJECTED`) 견적을 수정(마크업률, CIF 부대비용, 결제조건, 납기)하면 **기존 견적 행의 `status`를 `SUPERSEDED`로 갱신하고 `version + 1` 신규 행을 생성**하여 결정론적 재계산 결과를 반환한다 |
+| `PATCH` | `/api/v1/quotations/{quotation_id}` | Any Auth | **버전 생성 수정(Immutable Versioning)**: 승인 전(`DRAFT`/`PENDING_APPROVAL`/`REJECTED`) 견적을 수정(마크업률→신규 행 `applied_markup_rate` 저장, CIF 부대비용, 결제조건, 납기)하면 **기존 견적 행의 `status`를 `SUPERSEDED`로 갱신하고 `version + 1` 신규 행을 생성**하여 결정론적 재계산 결과를 반환한다 |
 | `POST` | `/api/v1/quotations/{quotation_id}/approve` | `STAFF` / **`MANAGER`** | **Human Only**: 견적 승인 (`is_below_min_margin = true`인 경우 `MANAGER`만 허용, `STAFF` 요청 시 `403 MANAGER_APPROVAL_REQUIRED`). `requires_manual_surcharge = true`인데 `surcharge_confirmed = false`이면 `409 SURCHARGE_NOT_CONFIRMED`. 성공 시 `status = "APPROVED"`, Case → `APPROVED` |
 | `POST` | `/api/v1/quotations/{quotation_id}/reject` | Any Auth | **Human Only**: 견적 반려 (`status = "REJECTED"`). `cancel_case: true` 전달 시 Case → `CANCELLED`, `false`이면 `QUOTATION_PENDING_APPROVAL` 유지(담당자가 `PATCH`로 `version + 1` 생성) |
 | `GET` | `/api/v1/quotations/{quotation_id}/pdf` | Any Auth | ReportLab 생성 영문 견적서 PDF 다운로드 (`application/pdf`) |
@@ -674,9 +678,9 @@ TradeFlow AI는 **AI 추론**, **결정론적 비즈니스 로직**, **인증된
 
 | Method | Path | Role | 설명 |
 |---|---|---|---|
-| `POST` | `/api/v1/agent/runs` | Any Auth | 자연어 요청 또는 특정 `case_id`로 Agent 실행 시작. 다음 대기 지점(`NEEDS_CLARIFICATION`, `WAITING_SUPPLIER_QUOTES`, `QUOTATION_PENDING_APPROVAL`)까지 실행 후 DB 상태 저장 및 종료 |
-| `POST` | `/api/v1/agent/runs/{agent_run_id}/resume` | Any Auth | 담당자 확인 응답 완료 또는 공급업체 회신 업로드 이후 현재 DB 상태를 읽어 후속 단계 재개 |
-| `GET` | `/api/v1/agent/runs` | Any Auth | Agent 실행 이력 목록 (`case_id`, `run_status`: `RUNNING`\|`PAUSED`\|`COMPLETED`\|`FAILED`) |
+| `POST` | `/api/v1/agent/runs` | Any Auth | 자연어 요청 또는 특정 `case_id`로 신규 `agent_runs` 실행 시작. 확인/회신 대기 시 `PAUSED`(`NEEDS_CLARIFICATION`/`WAITING_SUPPLIER_QUOTES`), 견적 초안 생성·일반 응답 완료 시 `COMPLETED`(`QUOTATION_CREATED`/`COMPLETED`), `max_steps(12)` 도달·오류 시 `FAILED`(`MAX_STEPS_REACHED`/`ERROR`) |
+| `POST` | `/api/v1/agent/runs/{agent_run_id}/resume` | Any Auth | **Alias 엔드포인트**: 담당자 확인 응답 완료 또는 공급업체 회신 업로드 이후 현재 DB 상태를 읽어 후속 단계를 재개한다. 기존 `agent_runs` 행을 수정하지 않고 **항상 `resumed_from_run_id = agent_run_id`로 연결된 신규 `agent_runs` 행을 생성**하여 반환한다 |
+| `GET` | `/api/v1/agent/runs` | Any Auth | Agent 실행 이력 목록 (`case_id`, `run_status`: `RUNNING`\|`PAUSED`\|`COMPLETED`\|`FAILED`, `resumed_from_run_id` 포함) |
 | `GET` | `/api/v1/agent/runs/{agent_run_id}` | Any Auth | 실행 상세 및 단계별 `agent_tool_calls` 입출력 로그 조회 |
 
 **예시: `POST /api/v1/agent/runs`**
@@ -687,9 +691,10 @@ TradeFlow AI는 **AI 추론**, **결정론적 비즈니스 로직**, **인증된
   "user_prompt": "Ocean Marine에서 요청한 견적서를 분석하고 재고와 공급업체 단가를 확인해서 영문 견적서를 만들어 줘."
 }
 
-// Response 200 OK (공급업체 견적 요청서 초안 생성 후 대기 지점 도달 예시)
+// Response 200 OK (공급업체 견적 요청서 초안 생성 후 일시정지 예시)
 {
   "agent_run_id": 1,
+  "resumed_from_run_id": null,
   "case_id": 1,
   "run_status": "PAUSED",
   "stop_reason": "WAITING_SUPPLIER_QUOTES",
@@ -706,13 +711,33 @@ TradeFlow AI는 **AI 추론**, **결정론적 비즈니스 로직**, **인증된
 }
 ```
 
+**예시: `POST /api/v1/agent/runs/1/resume` (신규 `agent_runs` 행 생성 + 견적 초안 완료 예시)**
+```json
+// Response 200 OK
+{
+  "agent_run_id": 2,
+  "resumed_from_run_id": 1,
+  "case_id": 1,
+  "run_status": "COMPLETED",
+  "stop_reason": "QUOTATION_CREATED",
+  "case_status_before": "WAITING_SUPPLIER_QUOTES",
+  "case_status_after": "QUOTATION_PENDING_APPROVAL",
+  "assistant_summary": "선정된 공급업체 원가를 기준으로 영문 견적서 초안(QUO-2026-001, 총액 $3,800.00, 매출총이익률 20.00%)을 생성했습니다. 검토 후 승인해 주세요.",
+  "pending_clarification": null,
+  "tool_calls": [
+    { "step_no": 1, "tool_name": "calculate_price", "duration_ms": 12, "status": "SUCCESS" },
+    { "step_no": 2, "tool_name": "create_quotation", "duration_ms": 98, "status": "SUCCESS" }
+  ]
+}
+```
+
 ---
 
 ### 3.10 RAG 사내 지식검색 (`/api/v1/knowledge`)
 
 | Method | Path | Role | 설명 |
 |---|---|---|---|
-| `POST` | `/api/v1/knowledge/documents` | **`MANAGER`** | 사내 규정/카탈로그 PDF 업로드 → 페이지별 분할 → 임베딩 생성(768d) → `knowledge_chunks` (`pgvector`) 저장 |
+| `POST` | `/api/v1/knowledge/documents` | **`MANAGER`** | 사내 규정/카탈로그 PDF 업로드 → 페이지별 분할 → `gemini-embedding-2` 임베딩 생성(768d, 자동 정규화) → `knowledge_chunks` (`pgvector`) 저장 |
 | `GET` | `/api/v1/knowledge/documents` | Any Auth | 등록된 지식 문서 목록 및 청크 수/인덱싱 상태 조회 |
 | `DELETE` | `/api/v1/knowledge/documents/{knowledge_doc_id}` | **`MANAGER`** | 지식 문서 및 벡터 청크 삭제 |
 | `POST` | `/api/v1/knowledge/query` | Any Auth | 자연어 질의응답. `rag_similarity_threshold` 미달 시 환각 차단 응답 반환, 근거 충족 시 문서명·페이지 인용 반환 |
@@ -747,7 +772,7 @@ TradeFlow AI는 **AI 추론**, **결정론적 비즈니스 로직**, **인증된
   ]
 }
 ```
-> 근거 문서가 임계값(`rag_similarity_threshold`, 기본 `"0.65"`) 미만이면 `has_sufficient_evidence: false`, `citations: []`, `answer: "등록된 사내 문서에서 관련 근거를 찾을 수 없습니다."`를 반환한다.
+> 근거 문서가 임계값(`rag_similarity_threshold`, 기본 `"0.65"` — 잠정값, STEP 7에서 샘플 5종 문서로 실측 튜닝) 미만이면 `has_sufficient_evidence: false`, `citations: []`, `answer: "등록된 사내 문서에서 관련 근거를 찾을 수 없습니다."`를 반환한다.
 
 ---
 
@@ -984,13 +1009,14 @@ STEP 3에서 우선 스캐폴딩하여 STEP 5(견적/발주) 및 STEP 6(AI Agent
 
 ### 5.2 Agent 실행 가드레일
 
-- **최대 스텝 제한**: 1회 실행(`run`)당 `agent_max_steps = 12`. 초과 시 `run_status = "PAUSED"`, `stop_reason = "MAX_STEPS_REACHED"`로 중단.
+- **최대 스텝 제한**: 1회 실행(`run`)당 `agent_max_steps = 12`. 초과 시 **`run_status = "FAILED"`, `stop_reason = "MAX_STEPS_REACHED"`**로 안전 종료.
 - **Allowlist 검증**: 등록된 12개 이름 외 함수 호출 시 즉시 거부하고 `agent_tool_calls.status = "BLOCKED"` 기록.
-- **Stop Conditions (자동 중단 지점)**:
-  1. `ask_user` 호출 완료 → `run_status = "PAUSED"`, `stop_reason = "NEEDS_CLARIFICATION"`
-  2. `request_supplier_quote`로 부족 품목 SRFQ 초안 생성 완료 → `run_status = "PAUSED"`, `stop_reason = "WAITING_SUPPLIER_QUOTES"`
-  3. `create_quotation`으로 견적 초안 생성 완료 → `run_status = "PAUSED"`, `stop_reason = "QUOTATION_PENDING_APPROVAL"`
-- **재개 원칙**: Agent는 이전 대화 히스토리에 의존하지 않고, 실행 시마다 `rfq_cases`, `rfq_case_items`, `pending_clarifications`, `supplier_quotes`, `quotations`의 **현재 DB 스냅샷**을 컨텍스트로 주입받아 이어서 실행한다.
+- **종료 및 일시정지 규칙 (`run_status` / `stop_reason`)**:
+  1. `ask_user` 호출 완료 → **`run_status = "PAUSED"`**, `stop_reason = "NEEDS_CLARIFICATION"`
+  2. `request_supplier_quote`로 부족 품목 SRFQ 초안 생성 완료 → **`run_status = "PAUSED"`**, `stop_reason = "WAITING_SUPPLIER_QUOTES"`
+  3. `create_quotation`으로 견적 초안 생성 완료 → **`run_status = "COMPLETED"`**, `stop_reason = "QUOTATION_CREATED"` (일반 질의 응답 완료 시 `run_status = "COMPLETED"`, `stop_reason = "COMPLETED"`)
+  4. 최대 스텝(`12`) 도달 또는 처리 불가 오류 → **`run_status = "FAILED"`**, `stop_reason = "MAX_STEPS_REACHED"` (또는 `"ERROR"`)
+- **재개 원칙**: 재개(`POST /api/v1/agent/runs/{agent_run_id}/resume` 또는 `clarifications/.../answer`의 `auto_resume_agent`)는 기존 `agent_runs` 행을 수정하지 않고 **항상 `resumed_from_run_id`로 직전 실행을 참조하는 신규 `agent_runs` 행을 생성**한다. Agent는 이전 대화 히스토리에 의존하지 않고, 실행 시마다 `rfq_cases`, `rfq_case_items`, `pending_clarifications`, `supplier_quotes`, `quotations`의 **현재 DB 스냅샷**을 컨텍스트로 주입받아 이어서 실행한다.
 
 ### 5.3 12개 Agent Tool JSON 입출력 스키마
 
@@ -1244,6 +1270,7 @@ STEP 3에서 우선 스캐폴딩하여 STEP 5(견적/발주) 및 STEP 6(AI Agent
 // 가드레일: 서버가 PostgreSQL에서 확정된 unit_cost(INVENTORY 평균단가 / PROCUREMENT 선정 공급업체 단가),
 // quantity, fulfillment_source, incoterms, requires_manual_surcharge, surcharge_amount, surcharge_confirmed,
 // system_settings(default_markup_rate, min_gross_margin_rate)를 직접 조회하여 Decimal 연산한다.
+// 기본 마크업률은 오직 system_settings['default_markup_rate']에서만 조회하며, 사용자 조정 마크업률은 quotations.applied_markup_rate에 저장된다.
 // LLM은 단가·수량·마크업률·부대비용 중 어떠한 값도 인자로 주입할 수 없다.
 
 // Output Schema
@@ -1301,8 +1328,9 @@ STEP 3에서 우선 스캐폴딩하여 STEP 5(견적/발주) 및 STEP 6(AI Agent
   "required_approver_role": "STAFF",
   "case_status": "QUOTATION_PENDING_APPROVAL",
   "pdf_url": "/api/v1/quotations/1/pdf",
-  "stop_reason": "QUOTATION_PENDING_APPROVAL",
-  "should_pause_run": true
+  "run_status": "COMPLETED",
+  "stop_reason": "QUOTATION_CREATED",
+  "should_stop_run": true
 }
 ```
 
@@ -1350,7 +1378,6 @@ STEP 3에서 우선 스캐폴딩하여 STEP 5(견적/발주) 및 STEP 6(AI Agent
         "ORIGIN_MISMATCH",
         "INCOTERMS_SURCHARGE",
         "OCR_UNCERTAIN",
-        "SUPPLIER_QUOTE_OVERDUE",
         "OTHER"
       ]
     },
