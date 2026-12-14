@@ -21,10 +21,12 @@ import type {
   CreateInvoiceRequest,
   CreatePurchaseOrderRequest,
   PurchaseOrderResponse,
+  PurchaseOrderSyncErpResponse,
 } from "@/lib/types";
 import {
   PO_STATUS_META,
   formatApiError,
+  formatCaseStatusLabel,
   formatDateOnly,
   formatDateTime,
   formatUsd,
@@ -107,7 +109,7 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
         method: "POST",
       });
       setOrderMessage(
-        "수주가 확정되었습니다 (APPROVED → ORDERED). 이제 발주서(PO) 또는 상업송장(Invoice)을 생성할 수 있습니다.",
+        "수주가 확정되었습니다. 이제 발주서(PO) 또는 상업송장(Invoice)을 생성할 수 있습니다.",
       );
       await onRefresh();
     } catch (err) {
@@ -143,16 +145,25 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
           : [res];
       const poNos = createdList.map((p) => p.po_no).join(", ");
       const excludedCount = res.excluded_inventory_item_count ?? 0;
-      setPoMessage(
-        `발주서(${poNos})가 생성되었습니다. (PROCUREMENT 품목 전용${
-          excludedCount > 0 ? `, 재고 출고 ${excludedCount}건 제외` : ""
-        }, UUID Idempotency-Key 발급 완료)`,
+      const hasFailedSync = createdList.some(
+        (p) => p.status === "ERP_SYNC_FAILED",
       );
+      if (hasFailedSync) {
+        setPoInfoBanner(
+          `발주서(${poNos})가 생성되었으나 ERP 연동이 일시 실패했습니다. 아래 'ERP 등록 재시도' 버튼으로 동일 멱등키 기반 복구를 실행해 주세요.`,
+        );
+      } else {
+        setPoMessage(
+          `발주서(${poNos})가 생성되었습니다. (외부 조달 품목 전용${
+            excludedCount > 0 ? `, 사내 재고 출고 ${excludedCount}건 제외` : ""
+          }, 중복 방지 멱등키 발급 완료)`,
+        );
+      }
       await onRefresh();
     } catch (err) {
       if (err instanceof ApiError && err.code === "NO_PROCUREMENT_ITEMS") {
         setPoInfoBanner(
-          "모든 품목이 사내 가용재고(INVENTORY)로 출고되므로 공급업체 발주서(PO) 생성 대상 품목이 없습니다. 아래 3단계 상업송장(Commercial Invoice) 발행으로 바로 진행해 주세요.",
+          "모든 품목이 사내 가용재고로 출고되므로 공급업체 발주서(PO) 생성 대상 품목이 없습니다. 아래 3단계 상업송장(Commercial Invoice) 발행으로 바로 진행해 주세요.",
         );
       } else {
         setPoError(formatApiError(err, "발주서(PO) 생성에 실패했습니다."));
@@ -166,14 +177,40 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
     setRetryingPoId(poId);
     setPoError(null);
     setPoMessage(null);
+    setPoInfoBanner(null);
     try {
-      await apiFetch(`/api/v1/purchase-orders/${poId}/sync-erp`, {
-        method: "POST",
-      });
-      setPoMessage("동일 Idempotency-Key로 Mock ERP 재동기화를 완료했습니다.");
+      const res = await apiFetch<PurchaseOrderSyncErpResponse>(
+        `/api/v1/purchase-orders/${poId}/sync-erp`,
+        {
+          method: "POST",
+        },
+      );
+      if (res.status === "ERP_SYNC_FAILED") {
+        setPoError(
+          res.erp_error_message || "ERP 발주 등록 재시도에 실패했습니다.",
+        );
+      } else {
+        const erpPoLabel = res.erp_po_no
+          ? `ERP 발주번호 ${res.erp_po_no}`
+          : `발주서 ${res.po_no}`;
+        if (res.idempotent_replay) {
+          setPoMessage(
+            `중복 방지 복구 완료 — 동일 멱등키로 기존 등록 건(${erpPoLabel})을 안전하게 확인했습니다.`,
+          );
+        } else {
+          setPoMessage(
+            `ERP 발주 등록이 완료되었습니다 (${erpPoLabel}${
+              res.retry_count && res.retry_count > 0
+                ? `, 재시도 ${res.retry_count}회`
+                : ""
+            }).`,
+          );
+        }
+      }
       await onRefresh();
     } catch (err) {
-      setPoError(formatApiError(err, "Mock ERP 발주 재동기화에 실패했습니다."));
+      setPoError(formatApiError(err, "Mock ERP 발주 등록 재시도에 실패했습니다."));
+      await onRefresh();
     } finally {
       setRetryingPoId(null);
     }
@@ -218,7 +255,7 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
         },
       );
       setInvoiceMessage(
-        `상업송장 ${inv.invoice_no} 발행이 완료되었으며 거래 건이 완료(INVOICED) 상태로 전이되었습니다.`,
+        `상업송장 ${inv.invoice_no} 발행이 완료되었으며 거래 건이 완료 상태로 전이되었습니다.`,
       );
       await onRefresh();
     } catch (err) {
@@ -266,11 +303,11 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
             </div>
             <div>
               <h3 className="text-sm font-bold text-slate-900">
-                1단계: 고객 수주 확정 (APPROVED → ORDERED)
+                1단계: 고객 수주 확정 (견적 승인 → 수주 확정)
               </h3>
               <p className="mt-0.5 text-xs text-slate-500">
-                승인된 견적에 대해 고객 발주 의사를 확인한 후 담당자가 수주를
-                확정합니다. (Human Only)
+                승인된 견적에 대해 고객 발주 의사를 확인한 후 담당자가 직접
+                수주를 확정합니다.
               </p>
             </div>
           </div>
@@ -278,7 +315,7 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
           {isOrderedOrInvoiced ? (
             <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800">
               <CheckCircle2 className="h-4 w-4 text-emerald-600" />
-              수주 확정 완료 ({caseData.status})
+              수주 확정 완료 ({formatCaseStatusLabel(caseData.status)})
             </span>
           ) : (
             <button
@@ -287,8 +324,8 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
               disabled={confirmingOrder || caseData.status !== "APPROVED"}
               title={
                 caseData.status !== "APPROVED"
-                  ? "견적 승인(APPROVED) 상태에서만 수주 확정이 가능합니다."
-                  : "수주 확정 (ORDERED)"
+                  ? "견적 승인 상태에서만 수주 확정이 가능합니다."
+                  : "수주 확정 실행"
               }
               className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500"
             >
@@ -297,7 +334,7 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
               ) : (
                 <CheckCircle2 className="h-3.5 w-3.5" />
               )}
-              수주 확정 (ORDERED)
+              수주 확정
             </button>
           )}
         </div>
@@ -337,8 +374,8 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
                 {caseData.purchase_orders.length}건)
               </h3>
               <p className="mt-0.5 text-xs text-slate-500">
-                RFC 4122 UUID `Idempotency-Key`로 중복 발주를 차단하며, ReportLab
-                영문 발주서 PDF를 생성합니다.
+                고유 UUID 멱등키로 중복 발주를 차단하며, 영문 발주서 PDF를
+                생성하고 ERP에 등록합니다.
               </p>
             </div>
           </div>
@@ -346,11 +383,11 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
           <div className="flex flex-wrap items-center gap-2 text-[11px]">
             <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 font-semibold text-amber-800">
               <ShoppingCart className="h-3 w-3" />
-              PROCUREMENT: {procurementCount}건
+              외부 조달 품목: {procurementCount}건
             </span>
             <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 font-semibold text-emerald-800">
               <Package className="h-3 w-3" />
-              INVENTORY (PO 제외): {inventoryCount}건
+              사내 재고 (발주 제외): {inventoryCount}건
             </span>
           </div>
         </div>
@@ -358,10 +395,9 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
         <div className="flex items-start gap-2 rounded-lg border border-sky-200 bg-sky-50/80 px-3.5 py-2.5 text-xs text-sky-900">
           <Info className="mt-0.5 h-4 w-4 shrink-0 text-sky-600" />
           <span>
-            발주서에는 <strong>`fulfillment_source = PROCUREMENT`</strong> 품목만
-            포함됩니다. 사내 재고(`INVENTORY`) 품목은 발주서에서 자동 제외되며,
-            전 품목 재고 출고 건은 발주서 없이 3단계 상업송장을 바로 발행할 수
-            있습니다.
+            발주서에는 <strong>외부 조달 품목</strong>만 포함됩니다. 사내 재고
+            출고 품목은 발주서에서 자동 제외되며, 전 품목 재고 출고 건은 발주서
+            없이 3단계 상업송장을 바로 발행할 수 있습니다.
           </span>
         </div>
 
@@ -435,13 +471,19 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
           <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50/70 p-5 text-center text-xs text-slate-500">
             생성된 발주서(PO)가 없습니다.
             {!isOrderedOrInvoiced &&
-              " 먼저 1단계에서 수주를 확정(ORDERED)해 주세요."}
+              " 먼저 1단계에서 수주를 확정해 주세요."}
           </div>
         ) : (
           <div className="space-y-4">
             {caseData.purchase_orders.map((po) => {
               const poId = getPoId(po);
               const meta = PO_STATUS_META[po.status] ?? PO_STATUS_META.CREATED;
+              const statusLabel =
+                po.status === "CREATED" ? "발주서 생성됨" : meta.label;
+              const canRetryErpSync =
+                po.status === "ERP_SYNC_FAILED" ||
+                po.status === "CREATED" ||
+                po.status === "ERP_SYNC_PENDING";
               return (
                 <div
                   key={poId}
@@ -456,11 +498,11 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
                         <span
                           className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-semibold ${meta.className}`}
                         >
-                          {meta.label}
+                          {statusLabel}
                         </span>
                         {po.erp_po_no && (
                           <span className="rounded border border-emerald-200 bg-white px-2 py-0.5 font-mono text-[10px] font-semibold text-emerald-700">
-                            ERP: {po.erp_po_no}
+                            ERP 발주번호: {po.erp_po_no}
                           </span>
                         )}
                       </div>
@@ -479,7 +521,7 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
                         )}
                       </div>
                       <div className="font-mono text-[11px] text-slate-500">
-                        Idempotency-Key: {po.idempotency_key}
+                        중복 방지 멱등키: {po.idempotency_key}
                       </div>
                     </div>
 
@@ -492,8 +534,7 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
                           {formatUsd(po.total_amount)}
                         </div>
                       </div>
-                      {(po.status === "ERP_SYNC_FAILED" ||
-                        po.status === "ERP_SYNC_PENDING") && (
+                      {canRetryErpSync && (
                         <button
                           type="button"
                           disabled={retryingPoId === poId}
@@ -505,7 +546,7 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
                           ) : (
                             <RefreshCw className="h-3.5 w-3.5" />
                           )}
-                          ERP 재시도
+                          ERP 등록 재시도
                         </button>
                       )}
                       <button
@@ -523,6 +564,13 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
                       </button>
                     </div>
                   </div>
+
+                  {po.status === "ERP_SYNC_FAILED" && po.erp_error_message && (
+                    <div className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+                      <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
+                      <span>ERP 연동 오류: {po.erp_error_message}</span>
+                    </div>
+                  )}
 
                   {po.notes && (
                     <div className="text-xs text-slate-600">
@@ -592,14 +640,14 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
               </h3>
               <p className="mt-0.5 text-xs text-slate-500">
                 선적일, 선박/항공편명, 결제 조건 및 품목별 HS 코드·원산지를
-                검증하여 상업송장을 발행하고 거래 건을 `INVOICED`로 완료합니다.
+                검증하여 상업송장을 발행하고 거래 건을 완료 처리합니다.
               </p>
             </div>
           </div>
           {isInvoiced && (
             <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-800">
               <FileCheck2 className="h-3.5 w-3.5 text-emerald-600" />
-              거래 완료 (INVOICED)
+              거래 완료
             </span>
           )}
         </div>
@@ -682,7 +730,7 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
           <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50/70 p-5 text-center text-xs text-slate-500">
             아직 발행된 상업송장이 없습니다.
             {!isOrderedOrInvoiced &&
-              " 수주 확정(ORDERED) 후 상업송장을 발행할 수 있습니다."}
+              " 수주 확정 후 상업송장을 발행할 수 있습니다."}
           </div>
         ) : (
           <div className="space-y-4">
@@ -701,7 +749,7 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
                           {inv.invoice_no}
                         </span>
                         <span className="rounded-full border border-emerald-200 bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
-                          {inv.status || "ISSUED"}
+                          {inv.status === "VOID" ? "취소됨" : "발행 완료"}
                         </span>
                         {inv.quotation_no && (
                           <span className="font-mono text-[11px] text-slate-500">

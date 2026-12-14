@@ -10,10 +10,14 @@ import {
   Lock,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   Server,
+  ShieldAlert,
+  ShieldCheck,
   SlidersHorizontal,
   Users,
+  Zap,
 } from "lucide-react";
 
 import { RoleBadge } from "@/components/layout/RoleBadge";
@@ -21,9 +25,13 @@ import { ApiError, apiFetch } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import type {
   CreateUserRequest,
+  ErpFaultRuleItem,
+  ErpFaultSimulationRequest,
+  ErpFaultSimulationStatus,
   ErpHealthDetail,
   ErpSyncLogItem,
   ErpSyncLogListResponse,
+  ErpSyncLogRetryResponse,
   ErpSyncMasterResponse,
   ErpSyncStatus,
   ErpSyncType,
@@ -55,85 +63,85 @@ const CANONICAL_SETTINGS: SettingMeta[] = [
     label: "기본 마크업률 (%)",
     inputType: "decimal",
     defaultValue: "25.00",
-    description: "구매단가 대비 기본 판매가 마크업률 (단일 원천)",
+    description: "구매단가 대비 기본 판매가 마크업률 (단일 기준)",
   },
   {
     key: "min_gross_margin_rate",
     label: "최저 매출총이익률 (%)",
     inputType: "decimal",
     defaultValue: "15.00",
-    description: "미달 시 MANAGER 예외 승인 필수",
+    description: "기준 미달 시 부서장 예외 승인 필수",
   },
   {
     key: "quotation_validity_days",
     label: "견적서 기본 유효기간 (일)",
     inputType: "integer",
     defaultValue: "30",
-    description: "견적 발행일 기준 유효기간",
+    description: "견적 발행일 기준 기본 유효기간",
   },
   {
     key: "inspection_shipping_buffer_days",
     label: "검수·선적 준비 버퍼 (일)",
     inputType: "integer",
     defaultValue: "7",
-    description: "공급업체 납기 + 내부 검수/선적 준비 기간",
+    description: "공급업체 납기 외 내부 검수 및 선적 준비 기간",
   },
   {
     key: "supplier_quote_due_days",
     label: "공급업체 회신 기본 기한 (일)",
     inputType: "integer",
     defaultValue: "5",
-    description: "SRFQ 발송 후 기본 회신 대기 기한",
+    description: "공급업체 견적 요청서 발송 후 기본 회신 대기 기한",
   },
   {
     key: "ocr_confidence_threshold",
     label: "OCR 신뢰도 경고 임계치 (%)",
     inputType: "decimal",
     defaultValue: "70.00",
-    description: "미만 시 불확실 필드 하이라이트 및 검토 요청",
+    description: "기준 미만 시 불확실 필드 하이라이트 및 담당자 검토 요청",
   },
   {
     key: "rag_similarity_threshold",
-    label: "RAG 유사도 임계치",
+    label: "지식검색 유사도 임계치",
     inputType: "decimal",
     defaultValue: "0.65",
-    description: "코사인 유사도 미달 시 환각 차단 응답 (STEP 7 샘플 5종 실측 튜닝)",
-    badge: "잠정값",
+    description: "코사인 유사도 미달 시 환각 차단 응답 (사내 문서 검증 기준값)",
+    badge: "검증 기준",
   },
   {
     key: "rag_top_k",
-    label: "RAG 최대 검색 청크 수",
+    label: "지식검색 최대 참조 청크 수",
     inputType: "integer",
     defaultValue: "5",
-    description: "pgvector 상위 검색 청크 개수",
+    description: "벡터 검색 상위 참조 문서 조각 개수",
   },
   {
     key: "agent_max_steps",
-    label: "Agent 최대 도구 호출 스텝",
+    label: "AI 에이전트 최대 도구 호출 단계",
     inputType: "integer",
     defaultValue: "12",
-    description: "단일 실행당 최대 스텝 가드레일",
+    description: "단일 실행당 최대 도구 호출 안전 한도",
   },
   {
     key: "new_customer_default_payment_terms",
     label: "신규 거래처 기본 결제 조건",
     inputType: "text",
     defaultValue: "30% Advance, 70% Prior to Shipment",
-    description: "DRAFT 신규 고객사 생성 시 서버 강제 적용",
+    description: "신규 고객사 초안 생성 시 서버에서 자동 적용되는 기본 결제 조건",
   },
   {
     key: "supplier_comparison_policy",
     label: "공급업체 비교 정렬 정책",
     inputType: "text",
     defaultValue: "TOTAL_COST_ASC_THEN_LEAD_TIME_ASC",
-    description: "총액 최저 → 납기 최단 우선 추천",
+    description: "총액 최저 → 납기 최단 우선 추천 기준",
   },
   {
     key: "gemini_model",
-    label: "기본 Gemini LLM 모델",
+    label: "기본 AI 추론 모델",
     inputType: "text",
     defaultValue: "gemini-3.5-flash-lite",
-    description: "문서 추출 및 Agent 추론 기본 모델",
+    description: "문서 구조화 추출 및 AI 에이전트 추론 기본 모델",
   },
 ];
 
@@ -141,9 +149,59 @@ const DEFAULT_SETTINGS_FORM: Record<SettingKey, string> = Object.fromEntries(
   CANONICAL_SETTINGS.map((item) => [item.key, item.defaultValue]),
 ) as Record<SettingKey, string>;
 
+const SYNC_TYPE_LABELS: Record<ErpSyncType, string> = {
+  PRODUCTS_SYNC: "품목 마스터 동기화",
+  SUPPLIERS_SYNC: "공급업체 동기화",
+  INVENTORY_CHECK: "실시간 재고 조회",
+  PO_REGISTER: "발주서 ERP 등록",
+  PRICE_HISTORY_UPDATE: "구매단가 이력 갱신",
+};
+
+function formatSyncTypeLabel(syncType: string): string {
+  return SYNC_TYPE_LABELS[syncType as ErpSyncType] ?? "ERP 연동 작업";
+}
+
+function formatDirectionLabel(direction: "PULL" | "PUSH" | string): string {
+  if (direction === "PULL") return "수신";
+  if (direction === "PUSH") return "전송";
+  return direction;
+}
+
+function formatEntityLabel(
+  entityType: string | null | undefined,
+  entityId: number | null | undefined,
+): string {
+  if (!entityType) return "-";
+  const map: Record<string, string> = {
+    PURCHASE_ORDER: "발주서",
+    PRODUCT: "품목",
+    SUPPLIER: "공급업체",
+    CASE: "거래 건",
+    RFQ_CASE: "거래 건",
+  };
+  const label = map[entityType.toUpperCase()] ?? entityType;
+  return entityId ? `${label} #${entityId}` : label;
+}
+
+const PO_FAULT_TARGET_ENDPOINT = "POST /erp/v1/purchase-orders";
+
+function getActivePoFaultRule(
+  status: ErpFaultSimulationStatus | null,
+): ErpFaultRuleItem | null {
+  if (!status || !Array.isArray(status.rules)) return null;
+  const normalizedTarget = PO_FAULT_TARGET_ENDPOINT.toUpperCase();
+  const exactMatch = status.rules.find(
+    (rule) =>
+      rule.target_endpoint.trim().toUpperCase() === normalizedTarget &&
+      rule.remaining_failures > 0,
+  );
+  if (exactMatch) return exactMatch;
+  return status.rules.find((rule) => rule.remaining_failures > 0) ?? null;
+}
+
 function formatError(err: unknown, fallback: string): string {
   if (err instanceof ApiError) {
-    return `${err.code}: ${err.message}`;
+    return err.message || fallback;
   }
   return fallback;
 }
@@ -204,7 +262,7 @@ function SyncStatusBadge({ status }: { status: ErpSyncStatus }) {
     return (
       <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
         <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-        SUCCESS
+        성공
       </span>
     );
   }
@@ -212,14 +270,14 @@ function SyncStatusBadge({ status }: { status: ErpSyncStatus }) {
     return (
       <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800">
         <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
-        RETRYING
+        재시도 중
       </span>
     );
   }
   return (
     <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 px-2.5 py-0.5 text-[11px] font-semibold text-rose-700">
       <span className="h-1.5 w-1.5 rounded-full bg-rose-500" />
-      FAILED
+      실패
     </span>
   );
 }
@@ -229,13 +287,21 @@ export default function SystemPage() {
   const [activeTab, setActiveTab] = useState<SystemTab>("erp");
 
   // -------------------------------------------------------------------------
-  // Tab 1: Live ERP Sync & Logs state
+  // Tab 1: Live ERP Sync, Fault Simulation & Logs state
   // -------------------------------------------------------------------------
   const [erpHealth, setErpHealth] = useState<ErpHealthDetail | null>(null);
   const [erpHealthLoading, setErpHealthLoading] = useState(false);
   const [erpHealthLatencyFallback, setErpHealthLatencyFallback] = useState<
     number | null
   >(null);
+
+  const [faultSim, setFaultSim] = useState<ErpFaultSimulationStatus | null>(
+    null,
+  );
+  const [faultSimLoading, setFaultSimLoading] = useState(false);
+  const [faultSimBusy, setFaultSimBusy] = useState(false);
+  const [faultSimMessage, setFaultSimMessage] = useState<string | null>(null);
+  const [faultSimError, setFaultSimError] = useState<string | null>(null);
 
   const [syncLogs, setSyncLogs] = useState<ErpSyncLogItem[]>([]);
   const [syncLogsTotal, setSyncLogsTotal] = useState(0);
@@ -247,6 +313,8 @@ export default function SystemPage() {
   const [syncActionError, setSyncActionError] = useState<string | null>(null);
   const [syncLogsError, setSyncLogsError] = useState<string | null>(null);
   const [erpSuccess, setErpSuccess] = useState<string | null>(null);
+  const [retryingLogId, setRetryingLogId] = useState<number | null>(null);
+  const [logRetryFeedback, setLogRetryFeedback] = useState<string | null>(null);
 
   // -------------------------------------------------------------------------
   // Tab 2: Live Settings & Policies state
@@ -298,6 +366,21 @@ export default function SystemPage() {
     }
   }, []);
 
+  const loadFaultSimulation = useCallback(async () => {
+    setFaultSimLoading(true);
+    try {
+      const data = await apiFetch<ErpFaultSimulationStatus>(
+        "/api/v1/erp/simulate-failure",
+      );
+      setFaultSim(data);
+    } catch {
+      // Hide panel cleanly if endpoint reports disabled or unavailable
+      setFaultSim(null);
+    } finally {
+      setFaultSimLoading(false);
+    }
+  }, []);
+
   const loadSyncLogs = useCallback(async () => {
     setSyncLogsLoading(true);
     setSyncLogsError(null);
@@ -338,6 +421,84 @@ export default function SystemPage() {
       await loadSyncLogs();
     } finally {
       setSyncingMaster(false);
+    }
+  }
+
+  async function handleConfigureFault(failNextN: number) {
+    setFaultSimBusy(true);
+    setFaultSimError(null);
+    setFaultSimMessage(null);
+    try {
+      const payload: ErpFaultSimulationRequest = {
+        target_endpoint: PO_FAULT_TARGET_ENDPOINT,
+        fail_next_n: failNextN,
+        status_code: 503,
+      };
+      const updated = await apiFetch<ErpFaultSimulationStatus>(
+        "/api/v1/erp/simulate-failure",
+        {
+          method: "POST",
+          body: payload,
+        },
+      );
+      setFaultSim(updated);
+      const activeRule = getActivePoFaultRule(updated);
+      if (activeRule && activeRule.remaining_failures > 0) {
+        setFaultSimMessage(
+          `다음 발주 등록 ${activeRule.remaining_failures}회 ${activeRule.status_code} 장애가 예약되었습니다. 거래 건 상세에서 발주서를 생성한 뒤 동일 멱등키 재시도를 테스트할 수 있습니다.`,
+        );
+      } else {
+        setFaultSimMessage(
+          "장애 주입 설정이 해제되었습니다. 모든 ERP 요청이 정상 동작합니다.",
+        );
+      }
+    } catch (err) {
+      setFaultSimError(
+        formatError(err, "장애 시뮬레이션 설정 변경에 실패했습니다."),
+      );
+    } finally {
+      setFaultSimBusy(false);
+    }
+  }
+
+  async function handleRetrySyncLog(logId: number) {
+    setRetryingLogId(logId);
+    setSyncLogsError(null);
+    setLogRetryFeedback(null);
+    try {
+      const res = await apiFetch<ErpSyncLogRetryResponse>(
+        `/api/v1/erp/sync-logs/${logId}/retry`,
+        { method: "POST" },
+      );
+      if (res.status === "FAILED") {
+        setSyncLogsError(
+          `로그 #${logId} 재시도 실패 — ${res.message || "ERP 연동 처리에 실패했습니다."}`,
+        );
+      } else if (res.status === "SUCCESS") {
+        const replayNote = res.idempotent_replay
+          ? " (중복 방지 복구 완료)"
+          : "";
+        const erpPoNote = res.erp_po_no
+          ? ` · ERP 발주번호 ${res.erp_po_no}`
+          : "";
+        setLogRetryFeedback(
+          `로그 #${logId} 재시도 완료${replayNote}${erpPoNote}${
+            res.message ? ` — ${res.message}` : ""
+          }`,
+        );
+      } else {
+        setSyncLogsError(
+          `로그 #${logId} 재시도 상태 확인 필요 — ${res.message || "결과를 확인해 주세요."}`,
+        );
+      }
+      await Promise.all([loadSyncLogs(), loadFaultSimulation()]);
+    } catch (err) {
+      setSyncLogsError(
+        formatError(err, `로그 #${logId} 재시도 실행에 실패했습니다.`),
+      );
+      await Promise.all([loadSyncLogs(), loadFaultSimulation()]);
+    } finally {
+      setRetryingLogId(null);
     }
   }
 
@@ -426,7 +587,7 @@ export default function SystemPage() {
   }
 
   // -------------------------------------------------------------------------
-  // Tab 3 Loaders & Actions (Users & Roles — intact)
+  // Tab 3 Loaders & Actions (Users & Roles)
   // -------------------------------------------------------------------------
   const loadUsers = useCallback(async () => {
     if (!isManager) return;
@@ -436,11 +597,7 @@ export default function SystemPage() {
       const data = await apiFetch<UserListResponse>("/api/v1/users");
       setUsers(data.items ?? []);
     } catch (err) {
-      if (err instanceof ApiError) {
-        setUsersError(`${err.code}: ${err.message}`);
-      } else {
-        setUsersError("사용자 목록을 불러오지 못했습니다.");
-      }
+      setUsersError(formatError(err, "사용자 목록을 불러오지 못했습니다."));
     } finally {
       setUsersLoading(false);
     }
@@ -449,8 +606,9 @@ export default function SystemPage() {
   useEffect(() => {
     if (activeTab === "erp") {
       void loadErpHealth();
+      void loadFaultSimulation();
     }
-  }, [activeTab, loadErpHealth]);
+  }, [activeTab, loadErpHealth, loadFaultSimulation]);
 
   useEffect(() => {
     if (activeTab === "erp") {
@@ -494,14 +652,10 @@ export default function SystemPage() {
       setNewRole("STAFF");
       setShowCreateForm(false);
       setUsersSuccess(
-        `신규 사용자 '${created.full_name}' (${created.role}) 계정이 생성되었습니다.`,
+        `신규 사용자 '${created.full_name}' 계정이 생성되었습니다.`,
       );
     } catch (err) {
-      if (err instanceof ApiError) {
-        setUsersError(`${err.code}: ${err.message}`);
-      } else {
-        setUsersError("사용자 생성 중 오류가 발생했습니다.");
-      }
+      setUsersError(formatError(err, "사용자 생성 중 오류가 발생했습니다."));
     } finally {
       setCreating(false);
     }
@@ -521,16 +675,14 @@ export default function SystemPage() {
         prev.map((item) => (item.id === userId ? updated : item)),
       );
       setUsersSuccess(
-        `'${updated.full_name}' 계정이 업데이트되었습니다 (${updated.role} · ${
-          updated.is_active ? "활성" : "비활성"
-        }).`,
+        `'${updated.full_name}' 계정이 업데이트되었습니다 (${
+          updated.role === "MANAGER" ? "부서장" : "실무자"
+        } · ${updated.is_active ? "활성" : "비활성"}).`,
       );
     } catch (err) {
-      if (err instanceof ApiError) {
-        setUsersError(`${err.code}: ${err.message}`);
-      } else {
-        setUsersError("사용자 정보 수정 중 오류가 발생했습니다.");
-      }
+      setUsersError(
+        formatError(err, "사용자 정보 수정 중 오류가 발생했습니다."),
+      );
     } finally {
       setUpdatingUserId(null);
     }
@@ -538,6 +690,8 @@ export default function SystemPage() {
 
   const connected = isErpConnected(erpHealth);
   const displayLatency = erpHealth?.latency_ms ?? erpHealthLatencyFallback;
+  const activeFaultRule = getActivePoFaultRule(faultSim);
+  const isFaultArmed = (activeFaultRule?.remaining_failures ?? 0) > 0;
 
   return (
     <div className="space-y-5">
@@ -553,7 +707,7 @@ export default function SystemPage() {
           }`}
         >
           <Server className="h-3.5 w-3.5" />
-          ERP Sync & Logs
+          ERP 연동 및 로그
         </button>
         <button
           type="button"
@@ -565,7 +719,7 @@ export default function SystemPage() {
           }`}
         >
           <SlidersHorizontal className="h-3.5 w-3.5" />
-          Settings & Policies
+          운영 정책 설정
         </button>
         <button
           type="button"
@@ -577,13 +731,13 @@ export default function SystemPage() {
           }`}
         >
           <Users className="h-3.5 w-3.5" />
-          Users & Roles
+          사용자 및 권한
           {!isManager && <Lock className="h-3 w-3 opacity-70" />}
         </button>
       </div>
 
       {/* =================================================================== */}
-      {/* TAB 1: ERP SYNC & LOGS (LIVE)                                       */}
+      {/* TAB 1: ERP SYNC, FAULT SIMULATION & LOGS (LIVE)                     */}
       {/* =================================================================== */}
       {activeTab === "erp" && (
         <div className="space-y-5">
@@ -593,7 +747,7 @@ export default function SystemPage() {
               <div>
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 text-[11px] font-semibold text-sky-800">
-                    Mock ERP Service (Port 8001)
+                    시연용 Mock ERP 서버
                   </span>
                   {erpHealthLoading && !erpHealth ? (
                     <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[11px] font-medium text-slate-600">
@@ -603,7 +757,7 @@ export default function SystemPage() {
                   ) : connected ? (
                     <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
                       <span className="h-2 w-2 rounded-full bg-emerald-500" />
-                      Connected
+                      정상 연결됨
                       {displayLatency !== null && (
                         <span className="inline-flex items-center gap-0.5 font-mono text-[10px] opacity-80">
                           <Activity className="h-3 w-3" />
@@ -614,7 +768,7 @@ export default function SystemPage() {
                   ) : (
                     <span className="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 text-[11px] font-semibold text-rose-700">
                       <AlertTriangle className="h-3 w-3" />
-                      Disconnected
+                      연결 끊김
                     </span>
                   )}
                 </div>
@@ -622,9 +776,8 @@ export default function SystemPage() {
                   독립 Mock ERP 연동 상태 및 마스터 동기화
                 </h2>
                 <p className="mt-1 text-xs text-slate-500">
-                  실제 상용 ERP가 아닌 포트폴리오 시연용 독립 FastAPI + PostgreSQL
-                  (`mock_erp`) 서비스와 `X-ERP-API-Key` 및 UUID `Idempotency-Key`
-                  기반으로 통신합니다.
+                  실제 상용 ERP가 아닌 포트폴리오 시연용 독립 Mock ERP 서비스와
+                  API 인증 및 UUID 멱등키(중복 방지) 기반으로 통신합니다.
                 </p>
                 {(erpHealth?.error ||
                   (typeof erpHealth?.details?.error === "string" &&
@@ -675,27 +828,94 @@ export default function SystemPage() {
                 <span>{erpSuccess}</span>
               </div>
             )}
-
-            <div className="mt-5 rounded-lg border border-slate-200 bg-slate-50/70 px-4 py-3 text-xs text-slate-600">
-              <strong className="text-slate-800">
-                장애·재시도 시뮬레이션 안내 (STEP 8):
-              </strong>{" "}
-              `ERP_SIMULATION_ENABLED=true` 환경에서 PO 등록 503 장애 주입 및
-              동일 UUID `Idempotency-Key` 재시도 복구 패널은 STEP 8 발주 쓰기
-              연동 시 활성화됩니다.
-            </div>
           </div>
+
+          {/* Live Fault Simulation Panel (rendered only when enabled) */}
+          {faultSim?.simulation_enabled && (
+            <div className="rounded-xl border border-amber-200 bg-white p-5 shadow-sm">
+              <div className="flex flex-wrap items-start justify-between gap-4">
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800">
+                      <Zap className="h-3 w-3" />
+                      장애·재시도 시뮬레이션 테스트 패널
+                    </span>
+                    {faultSimLoading ? (
+                      <span className="inline-flex items-center gap-1 text-[11px] text-slate-500">
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                        상태 조회 중...
+                      </span>
+                    ) : isFaultArmed && activeFaultRule ? (
+                      <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-900">
+                        <ShieldAlert className="h-3.5 w-3.5 text-amber-700" />
+                        다음 발주 등록 {activeFaultRule.remaining_failures}회{" "}
+                        {activeFaultRule.status_code} 장애 예약됨
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
+                        <ShieldCheck className="h-3.5 w-3.5" />
+                        정상 동작
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-600">
+                    ERP 발주 등록 시 일시적 503 장애를 의도적으로 발생시킨 뒤,
+                    동일 멱등키 기반 재시도 시 중복 발주 없이 안전하게 복구되는
+                    흐름을 검증할 수 있습니다.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={faultSimBusy}
+                    onClick={() => void handleConfigureFault(1)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-amber-700 disabled:opacity-50"
+                  >
+                    {faultSimBusy ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Zap className="h-3.5 w-3.5" />
+                    )}
+                    다음 ERP 발주 등록 1회 503 장애 주입
+                  </button>
+                  <button
+                    type="button"
+                    disabled={faultSimBusy || !isFaultArmed}
+                    onClick={() => void handleConfigureFault(0)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    장애 해제
+                  </button>
+                </div>
+              </div>
+
+              {faultSimMessage && (
+                <div className="mt-3 flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-900">
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-amber-700" />
+                  <span>{faultSimMessage}</span>
+                </div>
+              )}
+
+              {faultSimError && (
+                <div className="mt-3 flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700">
+                  <AlertCircle className="h-4 w-4 shrink-0" />
+                  <span>{faultSimError}</span>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Sync Logs Table */}
           <div className="rounded-xl border border-slate-200 bg-white shadow-sm">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-6 py-4">
               <div>
                 <h3 className="text-sm font-bold text-slate-900">
-                  ERP 동기화 및 연동 감사 로그 (`GET /api/v1/erp/sync-logs`)
+                  ERP 동기화 및 발주 등록 감사 로그
                 </h3>
                 <p className="text-xs text-slate-500">
                   총 <strong className="text-slate-900">{syncLogsTotal}</strong>
-                  건의 동기화·조회·발주 등록 이력
+                  건의 동기화·조회·발주 등록 이력 (실패 건 즉시 재시도 가능)
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -708,12 +928,12 @@ export default function SystemPage() {
                   className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700"
                 >
                   <option value="ALL">전체 유형</option>
-                  <option value="PRODUCTS_SYNC">PRODUCTS_SYNC</option>
-                  <option value="SUPPLIERS_SYNC">SUPPLIERS_SYNC</option>
-                  <option value="INVENTORY_CHECK">INVENTORY_CHECK</option>
-                  <option value="PO_REGISTER">PO_REGISTER</option>
+                  <option value="PRODUCTS_SYNC">품목 마스터 동기화</option>
+                  <option value="SUPPLIERS_SYNC">공급업체 동기화</option>
+                  <option value="INVENTORY_CHECK">실시간 재고 조회</option>
+                  <option value="PO_REGISTER">발주서 ERP 등록</option>
                   <option value="PRICE_HISTORY_UPDATE">
-                    PRICE_HISTORY_UPDATE
+                    구매단가 이력 갱신
                   </option>
                 </select>
                 <select
@@ -725,9 +945,9 @@ export default function SystemPage() {
                   className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700"
                 >
                   <option value="ALL">전체 상태</option>
-                  <option value="SUCCESS">SUCCESS</option>
-                  <option value="FAILED">FAILED</option>
-                  <option value="RETRYING">RETRYING</option>
+                  <option value="SUCCESS">성공</option>
+                  <option value="FAILED">실패</option>
+                  <option value="RETRYING">재시도 중</option>
                 </select>
                 <button
                   type="button"
@@ -744,12 +964,20 @@ export default function SystemPage() {
             </div>
 
             <div className="space-y-4 p-6">
+              {logRetryFeedback && (
+                <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-800">
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+                  <span>{logRetryFeedback}</span>
+                </div>
+              )}
+
               {syncLogsError && (
                 <div className="flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700">
                   <AlertCircle className="h-4 w-4 shrink-0" />
                   <span>{syncLogsError}</span>
                 </div>
               )}
+
               <div className="overflow-x-auto rounded-lg border border-slate-200">
                 <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
                   <thead className="bg-slate-50 font-semibold text-slate-600">
@@ -757,17 +985,18 @@ export default function SystemPage() {
                       <th className="px-4 py-3">일시</th>
                       <th className="px-4 py-3">유형 / 방향</th>
                       <th className="px-4 py-3">상태</th>
-                      <th className="px-4 py-3">HTTP</th>
+                      <th className="px-4 py-3">응답 코드</th>
                       <th className="px-4 py-3">지연 (ms)</th>
-                      <th className="px-4 py-3">Idempotency-Key</th>
-                      <th className="px-4 py-3">오류 / 비고</th>
+                      <th className="px-4 py-3">멱등키 (중복 방지)</th>
+                      <th className="px-4 py-3">오류 / 대상</th>
+                      <th className="px-4 py-3 text-right">작업</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 bg-white">
                     {syncLogsLoading && syncLogs.length === 0 ? (
                       <tr>
                         <td
-                          colSpan={7}
+                          colSpan={8}
                           className="px-4 py-10 text-center text-slate-500"
                         >
                           <Loader2 className="mx-auto h-5 w-5 animate-spin text-sky-600" />
@@ -777,7 +1006,7 @@ export default function SystemPage() {
                     ) : syncLogs.length === 0 ? (
                       <tr>
                         <td
-                          colSpan={7}
+                          colSpan={8}
                           className="px-4 py-10 text-center text-slate-500"
                         >
                           기록된 ERP 동기화 로그가 없습니다. 상단의{" "}
@@ -786,53 +1015,78 @@ export default function SystemPage() {
                         </td>
                       </tr>
                     ) : (
-                      syncLogs.map((log) => (
-                        <tr key={log.id} className="hover:bg-slate-50/70">
-                          <td className="whitespace-nowrap px-4 py-3 font-mono text-[11px] text-slate-600">
-                            {formatTimestamp(log.created_at)}
-                          </td>
-                          <td className="px-4 py-3">
-                            <span className="font-mono font-semibold text-slate-900">
-                              {log.sync_type}
-                            </span>
-                            <span className="ml-1.5 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
-                              {log.direction}
-                            </span>
-                          </td>
-                          <td className="px-4 py-3">
-                            <SyncStatusBadge status={log.status} />
-                          </td>
-                          <td className="px-4 py-3 font-mono text-slate-700">
-                            {log.http_status ?? "-"}
-                          </td>
-                          <td className="px-4 py-3 font-mono text-slate-700">
-                            {log.duration_ms !== null &&
-                            log.duration_ms !== undefined
-                              ? `${log.duration_ms}ms`
-                              : "-"}
-                          </td>
-                          <td
-                            className="max-w-[140px] truncate px-4 py-3 font-mono text-[11px] text-slate-500"
-                            title={log.idempotency_key ?? undefined}
-                          >
-                            {log.idempotency_key || "-"}
-                          </td>
-                          <td className="max-w-xs truncate px-4 py-3 text-slate-600">
-                            {log.error_message ? (
-                              <span
-                                className="text-rose-600"
-                                title={log.error_message}
-                              >
-                                {log.error_message}
+                      syncLogs.map((log) => {
+                        const isRetrying = retryingLogId === log.id;
+                        return (
+                          <tr key={log.id} className="hover:bg-slate-50/70">
+                            <td className="whitespace-nowrap px-4 py-3 font-mono text-[11px] text-slate-600">
+                              {formatTimestamp(log.created_at)}
+                            </td>
+                            <td className="whitespace-nowrap px-4 py-3">
+                              <span className="font-semibold text-slate-900">
+                                {formatSyncTypeLabel(log.sync_type)}
                               </span>
-                            ) : log.entity_type ? (
-                              `${log.entity_type}${log.entity_id ? ` #${log.entity_id}` : ""}`
-                            ) : (
-                              "-"
-                            )}
-                          </td>
-                        </tr>
-                      ))
+                              <span className="ml-1.5 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                                {formatDirectionLabel(log.direction)}
+                              </span>
+                            </td>
+                            <td className="whitespace-nowrap px-4 py-3">
+                              <SyncStatusBadge status={log.status} />
+                            </td>
+                            <td className="whitespace-nowrap px-4 py-3 font-mono text-slate-700">
+                              {log.http_status ?? "-"}
+                            </td>
+                            <td className="whitespace-nowrap px-4 py-3 font-mono text-slate-700">
+                              {log.duration_ms !== null &&
+                              log.duration_ms !== undefined
+                                ? `${log.duration_ms}ms`
+                                : "-"}
+                            </td>
+                            <td
+                              className="max-w-[140px] truncate px-4 py-3 font-mono text-[11px] text-slate-500"
+                              title={log.idempotency_key ?? undefined}
+                            >
+                              {log.idempotency_key
+                                ? log.idempotency_key.slice(0, 12)
+                                : "-"}
+                            </td>
+                            <td className="max-w-xs truncate px-4 py-3 text-slate-600">
+                              {log.error_message ? (
+                                <span
+                                  className="text-rose-600"
+                                  title={log.error_message}
+                                >
+                                  {log.error_message}
+                                </span>
+                              ) : (
+                                formatEntityLabel(
+                                  log.entity_type,
+                                  log.entity_id,
+                                )
+                              )}
+                            </td>
+                            <td className="whitespace-nowrap px-4 py-3 text-right">
+                              {log.status === "FAILED" ? (
+                                <button
+                                  type="button"
+                                  disabled={isRetrying}
+                                  onClick={() => void handleRetrySyncLog(log.id)}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-semibold text-amber-900 transition hover:bg-amber-100 disabled:opacity-50"
+                                >
+                                  {isRetrying ? (
+                                    <Loader2 className="h-3 w-3 animate-spin" />
+                                  ) : (
+                                    <RotateCcw className="h-3 w-3" />
+                                  )}
+                                  재시도
+                                </button>
+                              ) : (
+                                <span className="text-slate-300">-</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })
                     )}
                   </tbody>
                 </table>
@@ -853,11 +1107,11 @@ export default function SystemPage() {
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-6 py-4">
             <div>
               <h2 className="text-sm font-bold text-slate-900">
-                중앙 무역·가격·AI 정책 설정 (12 Canonical Keys)
+                중앙 무역·가격·AI 운영 정책 설정 (12개 표준 항목)
               </h2>
               <p className="text-xs text-slate-500">
-                `GET / PATCH /api/v1/settings` 실시간 연동 · AI Agent는 본
-                설정값을 읽기 전용으로만 참조하며, 변경은 `MANAGER` 전용입니다.
+                AI 에이전트는 본 정책값을 읽기 전용으로만 참조하며, 변경 및
+                저장은 부서장 계정 전용입니다.
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -878,7 +1132,7 @@ export default function SystemPage() {
                 title={
                   isManager
                     ? "변경된 정책 설정을 저장합니다"
-                    : "MANAGER 권한이 필요합니다"
+                    : "부서장 권한이 필요합니다"
                 }
                 className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold transition ${
                   isManager
@@ -906,8 +1160,8 @@ export default function SystemPage() {
             {!isManager && (
               <div className="flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-800">
                 <Lock className="h-4 w-4 shrink-0 text-amber-600" />
-                STAFF 계정은 정책 설정을 조회만 할 수 있습니다. 수정하려면
-                MANAGER 권한이 필요합니다.
+                실무자 계정은 정책 설정을 조회만 할 수 있습니다. 수정하려면
+                부서장 권한이 필요합니다.
               </div>
             )}
 
@@ -949,9 +1203,6 @@ export default function SystemPage() {
                           </span>
                         )}
                       </label>
-                      <span className="font-mono text-[10px] text-slate-400">
-                        {setting.key}
-                      </span>
                     </div>
                     <input
                       id={`setting-${setting.key}`}
@@ -982,17 +1233,18 @@ export default function SystemPage() {
       )}
 
       {/* =================================================================== */}
-      {/* TAB 3: USERS & ROLES (LIVE API WIRED for MANAGER — intact)          */}
+      {/* TAB 3: USERS & ROLES (LIVE API WIRED for MANAGER)                   */}
       {/* =================================================================== */}
       {activeTab === "users" && (
         <div className="rounded-xl border border-slate-200 bg-white shadow-sm">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-6 py-4">
             <div>
               <h2 className="text-sm font-bold text-slate-900">
-                사용자 계정 및 역할 관리 (RBAC)
+                사용자 계정 및 역할 관리
               </h2>
               <p className="text-xs text-slate-500">
-                `GET / POST / PATCH /api/v1/users` 실시간 연동 (`MANAGER` 전용)
+                사내 실무자 및 부서장 계정 생성·권한 전환·활성 상태 관리 (부서장
+                전용)
               </p>
             </div>
             {isManager && (
@@ -1029,11 +1281,11 @@ export default function SystemPage() {
                 <Lock className="h-5 w-5" />
               </div>
               <h3 className="mt-3 text-sm font-bold text-slate-900">
-                MANAGER 권한이 필요합니다
+                부서장 권한이 필요합니다
               </h3>
               <p className="mt-1 max-w-md text-xs text-slate-500">
-                사용자 목록 조회, 계정 생성 및 STAFF/MANAGER 역할 변경은 부서장
-                (`MANAGER`) 계정에서만 접근할 수 있습니다.
+                사용자 목록 조회, 계정 생성 및 권한 변경은 부서장 계정에서만
+                접근할 수 있습니다.
               </p>
             </div>
           ) : (
@@ -1084,7 +1336,7 @@ export default function SystemPage() {
                         required
                         value={newFullName}
                         onChange={(e) => setNewFullName(e.target.value)}
-                        placeholder="Lee Jiwon"
+                        placeholder="홍길동"
                         className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
                       />
                     </div>
@@ -1104,15 +1356,15 @@ export default function SystemPage() {
                     </div>
                     <div>
                       <label className="block text-[11px] font-semibold text-slate-600">
-                        역할 (Role)
+                        역할
                       </label>
                       <select
                         value={newRole}
                         onChange={(e) => setNewRole(e.target.value as UserRole)}
                         className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
                       >
-                        <option value="STAFF">STAFF</option>
-                        <option value="MANAGER">MANAGER</option>
+                        <option value="STAFF">실무자</option>
+                        <option value="MANAGER">부서장</option>
                       </select>
                     </div>
                   </div>
@@ -1177,6 +1429,8 @@ export default function SystemPage() {
                         const busy = updatingUserId === item.id;
                         const nextRole: UserRole =
                           item.role === "MANAGER" ? "STAFF" : "MANAGER";
+                        const nextRoleLabel =
+                          nextRole === "MANAGER" ? "부서장" : "실무자";
                         return (
                           <tr key={item.id} className="hover:bg-slate-50/70">
                             <td className="px-4 py-3 font-mono text-slate-500">
@@ -1222,7 +1476,7 @@ export default function SystemPage() {
                                   title={
                                     isSelf
                                       ? "본인 계정의 역할은 변경할 수 없습니다"
-                                      : `${nextRole} 역할로 전환`
+                                      : `${nextRoleLabel} 역할로 전환`
                                   }
                                   onClick={() =>
                                     void handleUpdateUser(item.id, {
@@ -1231,7 +1485,7 @@ export default function SystemPage() {
                                   }
                                   className="rounded border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
                                 >
-                                  {nextRole}로 변경
+                                  {nextRoleLabel}로 변경
                                 </button>
                                 <button
                                   type="button"

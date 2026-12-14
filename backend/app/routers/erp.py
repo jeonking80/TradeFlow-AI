@@ -1,27 +1,42 @@
-"""Mock ERP connectivity, master sync, sync audit logs, and read-proxy router."""
+"""Mock ERP connectivity, master sync, sync logs, retry, fault proxy, and read-proxy router."""
 
 from __future__ import annotations
 
 import math
+import time
+from typing import Any
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.config import get_settings
+from app.core.errors import AppError, ConflictError, ForbiddenError, NotFoundError
 from app.core.security import get_current_user
 from app.db import get_db
+from app.models.enums import PurchaseOrderStatus
 from app.models.master import User
 from app.models.operations import ErpSyncLog
+from app.models.trade_docs import PurchaseOrder, PurchaseOrderItem
 from app.schemas.erp import (
+    ErpFaultInjectionRequest,
+    ErpFaultInjectionStatusResponse,
     ErpHealthResponse,
     ErpMasterSyncResponse,
     ErpPurchasePricesListResponse,
     ErpSuppliersListResponse,
     ErpSyncLogItem,
     ErpSyncLogListResponse,
+    ErpSyncRetryResponse,
 )
 from app.schemas.products import ErpPurchasePriceResponse, ErpSupplierResponse
-from app.services.erp_client import ErpClient, get_erp_client, sync_master_data
+from app.services.erp_client import (
+    ErpClient,
+    ErpUpstreamError,
+    get_erp_client,
+    sync_master_data,
+    sync_purchase_order_to_erp,
+)
 
 router = APIRouter(prefix="/erp", tags=["erp"])
 
@@ -106,6 +121,264 @@ def list_erp_sync_logs(
         page_size=page_size,
         total_pages=total_pages,
     )
+
+
+@router.post("/sync-logs/{log_id}/retry", response_model=ErpSyncRetryResponse)
+def retry_erp_sync_log(
+    log_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    erp_client: ErpClient = Depends(get_erp_client),
+) -> ErpSyncRetryResponse:
+    """Retry a FAILED ERP sync log entry (reusing the exact same UUID idempotency_key for POs)."""
+    log = db.execute(select(ErpSyncLog).where(ErpSyncLog.id == log_id)).scalar_one_or_none()
+    if log is None:
+        raise NotFoundError(
+            f"ERP sync log {log_id} was not found.",
+            details={"log_id": log_id},
+        )
+
+    if log.status != "FAILED":
+        raise ConflictError(
+            f"ERP sync log {log_id} cannot be retried because its status is '{log.status}'.",
+            code="SYNC_LOG_NOT_FAILED",
+            details={"log_id": log_id, "status": log.status},
+        )
+
+    next_retry_count = int(log.retry_count) + 1
+
+    if log.sync_type == "PO_REGISTER":
+        if log.entity_id is None:
+            raise ConflictError(
+                f"ERP sync log {log_id} has no linked purchase order ID.",
+                code="MISSING_ENTITY_ID",
+                details={"log_id": log_id},
+            )
+        po = db.execute(
+            select(PurchaseOrder).where(PurchaseOrder.id == log.entity_id)
+        ).scalar_one_or_none()
+        if po is None:
+            raise NotFoundError(
+                f"Purchase order {log.entity_id} referenced by sync log {log_id} was not found.",
+                details={"log_id": log_id, "po_id": log.entity_id},
+            )
+        if po.status == PurchaseOrderStatus.CANCELLED.value:
+            raise ConflictError(
+                f"Purchase order {po.po_no} is CANCELLED and cannot be retried.",
+                code="PO_CANCELLED",
+                details={"po_id": po.id, "status": po.status},
+            )
+        items = list(
+            db.execute(
+                select(PurchaseOrderItem)
+                .where(PurchaseOrderItem.purchase_order_id == po.id)
+                .order_by(PurchaseOrderItem.line_no.asc())
+            ).scalars()
+        )
+        po, succeeded = sync_purchase_order_to_erp(
+            db,
+            po=po,
+            items=items,
+            triggered_by=current_user.id,
+            erp_client=erp_client,
+            previous_retry_count=next_retry_count,
+        )
+        meta: dict[str, Any] = getattr(po, "_last_sync_meta", {})
+        return ErpSyncRetryResponse(
+            retried_log_id=log.id,
+            new_log_id=meta.get("sync_log_id"),
+            sync_type="PO_REGISTER",
+            status="SUCCESS" if succeeded else "FAILED",
+            idempotency_key=str(po.idempotency_key),
+            retry_count=next_retry_count,
+            erp_po_no=po.erp_po_no,
+            idempotent_replay=bool(meta.get("idempotent_replay", False)),
+            message=(
+                f"Purchase order {po.po_no} synced to Mock ERP ({po.erp_po_no})."
+                if succeeded
+                else str(meta.get("error_message") or "Purchase order ERP retry failed.")
+            ),
+        )
+
+    if log.sync_type in ("PRODUCTS_SYNC", "SUPPLIERS_SYNC"):
+        try:
+            result = sync_master_data(
+                db=db,
+                triggered_by=current_user.id,
+                erp_client=erp_client,
+                retry_count=next_retry_count,
+            )
+            sync_ids = result.get("sync_log_ids") or []
+            new_log_id = int(sync_ids[-1]) if sync_ids else None
+            return ErpSyncRetryResponse(
+                retried_log_id=log.id,
+                new_log_id=new_log_id,
+                sync_type=log.sync_type,
+                status="SUCCESS",
+                idempotency_key=None,
+                retry_count=next_retry_count,
+                erp_po_no=None,
+                idempotent_replay=False,
+                message=(
+                    f"Master data sync retry succeeded ({result['products_synced']} products, "
+                    f"{result['suppliers_checked']} suppliers)."
+                ),
+            )
+        except AppError as exc:
+            latest_failed = db.execute(
+                select(ErpSyncLog)
+                .where(ErpSyncLog.sync_type == log.sync_type, ErpSyncLog.status == "FAILED")
+                .order_by(ErpSyncLog.id.desc())
+                .limit(1)
+            ).scalar_one_or_none()
+            return ErpSyncRetryResponse(
+                retried_log_id=log.id,
+                new_log_id=latest_failed.id if latest_failed else None,
+                sync_type=log.sync_type,
+                status="FAILED",
+                idempotency_key=None,
+                retry_count=next_retry_count,
+                erp_po_no=None,
+                idempotent_replay=False,
+                message=exc.message,
+            )
+
+    if log.sync_type == "PRICE_HISTORY_UPDATE":
+        raw_req = dict(log.request_payload or {})
+        price_payload = {
+            k: raw_req[k]
+            for k in (
+                "part_number",
+                "erp_supplier_code",
+                "unit_price",
+                "currency",
+                "source_erp_po_no",
+                "effective_date",
+            )
+            if k in raw_req and raw_req[k] is not None
+        }
+        if not price_payload:
+            raise ConflictError(
+                f"Sync log {log_id} does not contain a replayable purchase price payload.",
+                code="INVALID_RETRY_PAYLOAD",
+                details={"log_id": log_id},
+            )
+        started = time.perf_counter()
+        try:
+            resp = erp_client.record_purchase_price(price_payload)
+            duration_ms = int((time.perf_counter() - started) * 1000)
+            new_log = ErpSyncLog(
+                sync_type="PRICE_HISTORY_UPDATE",
+                direction="PUSH",
+                entity_type=log.entity_type,
+                entity_id=log.entity_id,
+                idempotency_key=None,
+                request_payload=raw_req,
+                response_payload=resp,
+                http_status=201,
+                status="SUCCESS",
+                retry_count=next_retry_count,
+                error_message=None,
+                duration_ms=duration_ms,
+                triggered_by=current_user.id,
+            )
+            db.add(new_log)
+            db.commit()
+            db.refresh(new_log)
+            return ErpSyncRetryResponse(
+                retried_log_id=log.id,
+                new_log_id=new_log.id,
+                sync_type="PRICE_HISTORY_UPDATE",
+                status="SUCCESS",
+                idempotency_key=None,
+                retry_count=next_retry_count,
+                erp_po_no=str(raw_req.get("source_erp_po_no"))
+                if raw_req.get("source_erp_po_no")
+                else None,
+                idempotent_replay=False,
+                message="Purchase price history update retry succeeded.",
+            )
+        except (ErpUpstreamError, AppError) as exc:
+            duration_ms = (
+                exc.duration_ms
+                if isinstance(exc, ErpUpstreamError) and exc.duration_ms is not None
+                else int((time.perf_counter() - started) * 1000)
+            )
+            failed_log = ErpSyncLog(
+                sync_type="PRICE_HISTORY_UPDATE",
+                direction="PUSH",
+                entity_type=log.entity_type,
+                entity_id=log.entity_id,
+                idempotency_key=None,
+                request_payload=raw_req,
+                response_payload=(
+                    exc.upstream_body
+                    if isinstance(exc, ErpUpstreamError) and isinstance(exc.upstream_body, dict)
+                    else None
+                ),
+                http_status=exc.http_status if isinstance(exc, ErpUpstreamError) else None,
+                status="FAILED",
+                retry_count=next_retry_count,
+                error_message=exc.message,
+                duration_ms=duration_ms,
+                triggered_by=current_user.id,
+            )
+            db.add(failed_log)
+            db.commit()
+            db.refresh(failed_log)
+            return ErpSyncRetryResponse(
+                retried_log_id=log.id,
+                new_log_id=failed_log.id,
+                sync_type="PRICE_HISTORY_UPDATE",
+                status="FAILED",
+                idempotency_key=None,
+                retry_count=next_retry_count,
+                erp_po_no=None,
+                idempotent_replay=False,
+                message=exc.message,
+            )
+
+    raise ConflictError(
+        f"Sync type '{log.sync_type}' does not support automated retry.",
+        code="RETRY_NOT_SUPPORTED",
+        details={"log_id": log.id, "sync_type": log.sync_type},
+    )
+
+
+def _ensure_simulation_enabled() -> None:
+    if not get_settings().erp_simulation_enabled:
+        raise ForbiddenError(
+            "ERP fault simulation proxy is disabled in this environment.",
+            code="SIMULATION_DISABLED",
+        )
+
+
+@router.get("/simulate-failure", response_model=ErpFaultInjectionStatusResponse)
+def get_erp_simulate_failure_status(
+    _current_user: User = Depends(get_current_user),
+    erp_client: ErpClient = Depends(get_erp_client),
+) -> ErpFaultInjectionStatusResponse:
+    """Proxy Mock ERP fault injection status for the /system resilience console."""
+    _ensure_simulation_enabled()
+    payload = erp_client.get_fault_injection_status()
+    return ErpFaultInjectionStatusResponse.model_validate(payload)
+
+
+@router.post("/simulate-failure", response_model=ErpFaultInjectionStatusResponse)
+def configure_erp_simulate_failure(
+    payload: ErpFaultInjectionRequest,
+    _current_user: User = Depends(get_current_user),
+    erp_client: ErpClient = Depends(get_erp_client),
+) -> ErpFaultInjectionStatusResponse:
+    """Arm or clear a simulated Mock ERP failure rule (ERP_SIMULATION_ENABLED=true only)."""
+    _ensure_simulation_enabled()
+    result = erp_client.configure_fault_injection(
+        target_endpoint=payload.target_endpoint,
+        fail_next_n=payload.fail_next_n,
+        status_code=payload.status_code,
+        delay_seconds=payload.delay_seconds,
+    )
+    return ErpFaultInjectionStatusResponse.model_validate(result)
 
 
 @router.get("/suppliers", response_model=ErpSuppliersListResponse)

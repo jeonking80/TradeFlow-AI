@@ -22,6 +22,7 @@ from app.db import get_db
 from app.models.cases import RfqCase, RfqCaseItem
 from app.models.enums import CaseStatus, PurchaseOrderStatus, QuotationStatus
 from app.models.master import ProductCache, User
+from app.models.operations import ErpSyncLog
 from app.models.procurement import SupplierQuote
 from app.models.trade_docs import PurchaseOrder, PurchaseOrderItem, Quotation
 from app.schemas.purchase_orders import (
@@ -30,6 +31,12 @@ from app.schemas.purchase_orders import (
     PurchaseOrderItemResponse,
     PurchaseOrderListResponse,
     PurchaseOrderResponse,
+    PurchaseOrderSyncResponse,
+)
+from app.services.erp_client import (
+    ErpClient,
+    get_erp_client,
+    sync_purchase_order_to_erp,
 )
 from app.services.pdf_service import generate_purchase_order_pdf, pdf_content_disposition
 from app.services.pricing_service import DECIMAL_2, format_money, generate_po_no, q2
@@ -40,6 +47,9 @@ router = APIRouter(prefix="/purchase-orders", tags=["purchase-orders"])
 def serialize_purchase_order(
     po: PurchaseOrder,
     items: list[PurchaseOrderItem],
+    *,
+    erp_error_message: str | None = None,
+    purchase_price_recorded_to_erp: bool = False,
 ) -> PurchaseOrderResponse:
     """Convert a PurchaseOrder ORM entity and its items into the canonical DTO."""
     ordered_items = sorted(items, key=lambda row: (row.line_no, row.id))
@@ -56,6 +66,9 @@ def serialize_purchase_order(
         idempotency_key=str(po.idempotency_key),
         status=po.status,
         erp_po_no=po.erp_po_no,
+        erp_synced_at=po.erp_synced_at,
+        erp_error_message=erp_error_message,
+        purchase_price_recorded_to_erp=purchase_price_recorded_to_erp,
         expected_delivery_date=po.expected_delivery_date,
         notes=po.notes,
         items=[
@@ -74,6 +87,44 @@ def serialize_purchase_order(
         ],
         created_at=po.created_at,
     )
+
+
+def load_po_sync_metadata(
+    db: Session,
+    pos: list[PurchaseOrder],
+) -> tuple[dict[int, str | None], dict[int, bool]]:
+    """Load latest PO_REGISTER error_message and PRICE_HISTORY_UPDATE success flags."""
+    if not pos:
+        return {}, {}
+    po_ids = [po.id for po in pos]
+    status_by_id = {po.id: po.status for po in pos}
+    logs = list(
+        db.execute(
+            select(ErpSyncLog)
+            .where(
+                ErpSyncLog.entity_type == "PURCHASE_ORDER",
+                ErpSyncLog.entity_id.in_(po_ids),
+                ErpSyncLog.sync_type.in_(("PO_REGISTER", "PRICE_HISTORY_UPDATE")),
+            )
+            .order_by(ErpSyncLog.created_at.desc(), ErpSyncLog.id.desc())
+        ).scalars()
+    )
+    error_by_po: dict[int, str | None] = {pid: None for pid in po_ids}
+    price_recorded_by_po: dict[int, bool] = {pid: False for pid in po_ids}
+    for log in logs:
+        if log.entity_id is None:
+            continue
+        pid = int(log.entity_id)
+        if (
+            log.sync_type == "PO_REGISTER"
+            and log.status == "FAILED"
+            and status_by_id.get(pid) == PurchaseOrderStatus.ERP_SYNC_FAILED.value
+            and error_by_po.get(pid) is None
+        ):
+            error_by_po[pid] = log.error_message
+        elif log.sync_type == "PRICE_HISTORY_UPDATE" and log.status == "SUCCESS":
+            price_recorded_by_po[pid] = True
+    return error_by_po, price_recorded_by_po
 
 
 def _load_po_items_map(
@@ -160,10 +211,19 @@ def list_purchase_orders(
         ).scalars()
     )
     items_map = _load_po_items_map(db, [po.id for po in rows])
+    error_by_po, price_recorded_by_po = load_po_sync_metadata(db, rows)
     total_pages = math.ceil(total / page_size) if total > 0 else 0
 
     return PurchaseOrderListResponse(
-        items=[serialize_purchase_order(po, items_map.get(po.id, [])) for po in rows],
+        items=[
+            serialize_purchase_order(
+                po,
+                items_map.get(po.id, []),
+                erp_error_message=error_by_po.get(po.id),
+                purchase_price_recorded_to_erp=price_recorded_by_po.get(po.id, False),
+            )
+            for po in rows
+        ],
         total=total,
         page=page,
         page_size=page_size,
@@ -176,6 +236,7 @@ def create_purchase_orders(
     payload: PurchaseOrderCreateRequest,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    erp_client: ErpClient = Depends(get_erp_client),
 ) -> PurchaseOrderCreateResponse:
     """Create 1 PO per selected supplier covering ONLY PROCUREMENT items of an ORDERED case."""
     case = db.execute(select(RfqCase).where(RfqCase.id == payload.case_id)).scalar_one_or_none()
@@ -371,7 +432,25 @@ def create_purchase_orders(
         db.refresh(po)
         for poi in po_item_rows:
             db.refresh(poi)
-        serialized_pos.append(serialize_purchase_order(po, po_item_rows))
+        po, _ = sync_purchase_order_to_erp(
+            db,
+            po=po,
+            items=po_item_rows,
+            triggered_by=current_user.id,
+            erp_client=erp_client,
+            previous_retry_count=0,
+        )
+        meta: dict[str, Any] = getattr(po, "_last_sync_meta", {})
+        serialized_pos.append(
+            serialize_purchase_order(
+                po,
+                po_item_rows,
+                erp_error_message=meta.get("error_message"),
+                purchase_price_recorded_to_erp=bool(
+                    meta.get("purchase_price_recorded_to_erp", False)
+                ),
+            )
+        )
 
     first = serialized_pos[0]
     return PurchaseOrderCreateResponse(
@@ -401,7 +480,75 @@ def get_purchase_order(
             .order_by(PurchaseOrderItem.line_no.asc())
         ).scalars()
     )
-    return serialize_purchase_order(po, items)
+    error_by_po, price_recorded_by_po = load_po_sync_metadata(db, [po])
+    return serialize_purchase_order(
+        po,
+        items,
+        erp_error_message=error_by_po.get(po.id),
+        purchase_price_recorded_to_erp=price_recorded_by_po.get(po.id, False),
+    )
+
+
+@router.post("/{po_id}/sync-erp", response_model=PurchaseOrderSyncResponse)
+def sync_purchase_order_erp(
+    po_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    erp_client: ErpClient = Depends(get_erp_client),
+) -> PurchaseOrderSyncResponse:
+    """Manually retry or replay ERP PO registration reusing the exact same UUID idempotency_key."""
+    po = db.execute(select(PurchaseOrder).where(PurchaseOrder.id == po_id)).scalar_one_or_none()
+    if po is None:
+        raise NotFoundError(
+            f"Purchase order {po_id} was not found.",
+            details={"po_id": po_id},
+        )
+
+    if po.status == PurchaseOrderStatus.CANCELLED.value:
+        raise ConflictError(
+            f"Purchase order {po.po_no} is CANCELLED and cannot be synced to ERP.",
+            code="PO_CANCELLED",
+            details={"po_id": po.id, "status": po.status},
+        )
+
+    items = list(
+        db.execute(
+            select(PurchaseOrderItem)
+            .where(PurchaseOrderItem.purchase_order_id == po.id)
+            .order_by(PurchaseOrderItem.line_no.asc())
+        ).scalars()
+    )
+
+    max_prior_retry = db.execute(
+        select(func.max(ErpSyncLog.retry_count)).where(
+            ErpSyncLog.sync_type == "PO_REGISTER",
+            ErpSyncLog.entity_type == "PURCHASE_ORDER",
+            ErpSyncLog.entity_id == po.id,
+        )
+    ).scalar_one_or_none()
+    next_retry_count = int(max_prior_retry) + 1 if max_prior_retry is not None else 0
+
+    po, _ = sync_purchase_order_to_erp(
+        db,
+        po=po,
+        items=items,
+        triggered_by=current_user.id,
+        erp_client=erp_client,
+        previous_retry_count=next_retry_count,
+    )
+    meta: dict[str, Any] = getattr(po, "_last_sync_meta", {})
+    serialized = serialize_purchase_order(
+        po,
+        items,
+        erp_error_message=meta.get("error_message"),
+        purchase_price_recorded_to_erp=bool(meta.get("purchase_price_recorded_to_erp", False)),
+    )
+    return PurchaseOrderSyncResponse(
+        **serialized.model_dump(),
+        idempotent_replay=bool(meta.get("idempotent_replay", False)),
+        retry_count=next_retry_count,
+        sync_log_id=meta.get("sync_log_id"),
+    )
 
 
 @router.get("/{po_id}/pdf")

@@ -156,7 +156,7 @@ export default function CaseDetailPage({
       setCancelModalOpen(false);
       setCancelReason("");
       await handleRefresh();
-      setHeaderNotice("거래 건이 종료(CANCELLED) 처리되었습니다.");
+      setHeaderNotice("거래 건이 종료 처리되었습니다.");
     } catch (err) {
       setCancelError(formatApiError(err, "거래 종료 처리에 실패했습니다."));
     } finally {
@@ -394,9 +394,9 @@ export default function CaseDetailPage({
               }}
               title={
                 isTerminalStatus
-                  ? "이미 완료(INVOICED) 또는 종료(CANCELLED)된 거래 건입니다"
+                  ? "이미 완료 또는 종료된 거래 건입니다"
                   : blockedCancelByRole
-                    ? "ERP 동기화 발주서가 있어 MANAGER 권한이 필요합니다"
+                    ? "ERP 동기화 발주서가 있어 부서장 권한이 필요합니다"
                     : "거래 종료 사유 입력 후 취소 처리"
               }
               className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition ${
@@ -410,7 +410,7 @@ export default function CaseDetailPage({
               ) : (
                 <XCircle className="h-3.5 w-3.5" />
               )}
-              거래 종료 (CANCELLED)
+              거래 종료
             </button>
           </div>
         </div>
@@ -423,7 +423,7 @@ export default function CaseDetailPage({
               <span>
                 <strong>{caseData.incoterms}</strong> 조건은 운임·보험료가 자동
                 계산되지 않습니다. Overview 또는 Quotation 탭에서 부대비용을 수동
-                입력하고 확정(`surcharge_confirmed`)해 주세요.
+                입력하고 부대비용 확정 체크를 완료해 주세요.
               </span>
             </div>
             <button
@@ -515,7 +515,7 @@ export default function CaseDetailPage({
           <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white shadow-xl">
             <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4">
               <h3 className="text-sm font-bold text-slate-900">
-                거래 건 종료 (CANCELLED)
+                거래 건 종료
               </h3>
               <button
                 type="button"
@@ -527,9 +527,9 @@ export default function CaseDetailPage({
             </div>
             <form onSubmit={handleSubmitCancel} className="space-y-4 p-5">
               <div className="rounded-lg border border-rose-200 bg-rose-50/70 p-3 text-xs text-rose-900">
-                <strong>{caseData.case_no}</strong> 거래 건을 종료(`CANCELLED`)
-                상태로 변경합니다. 종료 후에는 상태 전이 및 견적/발주/송장
-                발행이 불가합니다.
+                <strong>{caseData.case_no}</strong> 거래 건을 종료 상태로
+                변경합니다. 종료 후에는 상태 전이 및 견적/발주/송장 발행이
+                불가합니다.
               </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-700">

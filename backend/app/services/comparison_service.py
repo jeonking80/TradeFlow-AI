@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
@@ -10,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.errors import (
+    AppError,
     ConflictError,
     InvalidStateTransitionError,
     NotFoundError,
@@ -19,7 +21,9 @@ from app.core.state_machine import TERMINAL_STATES
 from app.models.cases import RfqCase, RfqCaseItem
 from app.models.enums import CaseStatus
 from app.models.master import ProductCache, ProductTradeMeta, User
+from app.models.operations import ErpSyncLog
 from app.models.procurement import SupplierQuote, SupplierQuoteItem, SupplierRfq
+from app.services.erp_client import ErpClient, ErpUpstreamError
 from app.services.extraction_service import normalize_country
 from app.services.pricing_service import DECIMAL_2, format_money, q2
 
@@ -277,10 +281,11 @@ def select_supplier_quote(
     item_selections: list[dict[str, int]] | None,
     selection_reason: str | None,
     current_user: User,
+    erp_client: ErpClient | None = None,
 ) -> dict[str, Any]:
     """Confirm human supplier selection in SINGLE or SPLIT mode and lock confirmed unit costs."""
     del selection_reason  # Accepted by API contract for audit/UI notes
-    case, case_items, _, _ = _load_case_context(db, case_id)
+    case, case_items, products_by_id, _ = _load_case_context(db, case_id)
 
     if case.status != CaseStatus.WAITING_SUPPLIER_QUOTES:
         raise InvalidStateTransitionError(
@@ -516,6 +521,92 @@ def select_supplier_quote(
     db.add(case)
     db.commit()
 
+    # Best-effort push of confirmed supplier unit costs to Mock ERP purchase price history.
+    purchase_price_recorded_to_erp = False
+    if erp_client is not None and required_case_items:
+        sup_code_by_id: dict[int, str] = {}
+        for q in all_quotes:
+            if q.erp_supplier_code:
+                sup_code_by_id[q.erp_supplier_id] = q.erp_supplier_code
+
+        all_recorded = True
+        for ci in required_case_items:
+            prod = products_by_id.get(ci.product_cache_id) if ci.product_cache_id else None
+            sup_id = ci.selected_supplier_id
+            sup_code = (
+                sup_code_by_id.get(sup_id)
+                if sup_id is not None and sup_id in sup_code_by_id
+                else (f"SUP-{sup_id:03d}" if sup_id is not None else None)
+            )
+            if prod is None or ci.confirmed_unit_cost is None or not sup_code:
+                all_recorded = False
+                continue
+
+            price_req: dict[str, Any] = {
+                "part_number": prod.part_number,
+                "erp_supplier_code": sup_code,
+                "unit_price": format_money(ci.confirmed_unit_cost),
+                "currency": "USD",
+            }
+            log_req_payload: dict[str, object] = {
+                **price_req,
+                "case_id": case.id,
+                "case_item_id": ci.id,
+            }
+            started = time.perf_counter()
+            try:
+                price_resp = erp_client.record_purchase_price(price_req)
+                duration_ms = int((time.perf_counter() - started) * 1000)
+                db.add(
+                    ErpSyncLog(
+                        sync_type="PRICE_HISTORY_UPDATE",
+                        direction="PUSH",
+                        entity_type="RFQ_CASE_ITEM",
+                        entity_id=ci.id,
+                        idempotency_key=None,
+                        request_payload=log_req_payload,
+                        response_payload=price_resp,
+                        http_status=201,
+                        status="SUCCESS",
+                        retry_count=0,
+                        error_message=None,
+                        duration_ms=duration_ms,
+                        triggered_by=current_user.id,
+                    )
+                )
+            except (ErpUpstreamError, AppError) as exc:
+                all_recorded = False
+                duration_ms = (
+                    exc.duration_ms
+                    if isinstance(exc, ErpUpstreamError) and exc.duration_ms is not None
+                    else int((time.perf_counter() - started) * 1000)
+                )
+                http_status = exc.http_status if isinstance(exc, ErpUpstreamError) else None
+                resp_payload = (
+                    exc.upstream_body
+                    if isinstance(exc, ErpUpstreamError) and isinstance(exc.upstream_body, dict)
+                    else None
+                )
+                db.add(
+                    ErpSyncLog(
+                        sync_type="PRICE_HISTORY_UPDATE",
+                        direction="PUSH",
+                        entity_type="RFQ_CASE_ITEM",
+                        entity_id=ci.id,
+                        idempotency_key=None,
+                        request_payload=log_req_payload,
+                        response_payload=resp_payload,
+                        http_status=http_status,
+                        status="FAILED",
+                        retry_count=0,
+                        error_message=exc.message,
+                        duration_ms=duration_ms,
+                        triggered_by=current_user.id,
+                    )
+                )
+        db.commit()
+        purchase_price_recorded_to_erp = all_recorded
+
     selected_code = (
         next(iter(selected_supplier_codes)) if len(selected_supplier_codes) == 1 else None
     )
@@ -524,6 +615,6 @@ def select_supplier_quote(
         "selection_mode": selection_mode,
         "selected_erp_supplier_code": selected_code,
         "selected_total_cost": format_money(selected_total_cost),
-        "purchase_price_recorded_to_erp": False,
+        "purchase_price_recorded_to_erp": purchase_price_recorded_to_erp,
         "ready_for_quotation": True,
     }

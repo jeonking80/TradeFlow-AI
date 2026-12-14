@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from datetime import UTC, datetime
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 from urllib.parse import quote
 
@@ -16,6 +17,49 @@ from app.config import get_settings
 from app.core.errors import AppError, ErpRequestError, ErpUnavailableError
 from app.models.master import ProductCache
 from app.models.operations import ErpSyncLog
+from app.models.trade_docs import PurchaseOrder, PurchaseOrderItem
+
+
+class ErpUpstreamError(AppError):
+    """Structured error carrying HTTP status and sanitized upstream details from Mock ERP."""
+
+    status_code = 502
+    default_code = "ERP_UPSTREAM_ERROR"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        http_status: int | None = None,
+        upstream_code: str | None = None,
+        upstream_body: Any = None,
+        duration_ms: int | None = None,
+    ) -> None:
+        self.http_status = http_status
+        self.upstream_code = upstream_code
+        self.upstream_body = upstream_body
+        self.duration_ms = duration_ms
+        mapped_status = 503 if http_status in (503, 504) else 502
+        super().__init__(
+            message,
+            code=upstream_code or self.default_code,
+            status_code=mapped_status,
+            details={
+                "upstream_status": http_status,
+                "upstream_code": upstream_code,
+                "duration_ms": duration_ms,
+            },
+        )
+
+
+def _format_money_str(value: Decimal | int | str) -> str:
+    quantized = Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return f"{quantized:.2f}"
+
+
+def _sanitize_error_message(message: str, max_len: int = 500) -> str:
+    cleaned = " ".join(str(message).split())
+    return cleaned[:max_len] if cleaned else "Mock ERP upstream request failed."
 
 
 def _map_supplier_cache_entry(sup: dict[str, Any]) -> dict[str, Any]:
@@ -303,13 +347,365 @@ class ErpClient:
         db.commit()
         return payload
 
+    def _request_write_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: dict[str, Any] | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, Any], int]:
+        """Execute a JSON write/admin request against Mock ERP returning (status, body, ms)."""
+        started = time.perf_counter()
+        try:
+            with self._build_client(include_api_key=True) as client:
+                response = client.request(
+                    method,
+                    path,
+                    json=json_body,
+                    headers=extra_headers,
+                )
+        except httpx.TimeoutException as exc:
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
+            raise ErpUpstreamError(
+                f"Mock ERP request to '{path}' timed out.",
+                http_status=504,
+                upstream_code="ERP_TIMEOUT",
+                duration_ms=elapsed_ms,
+            ) from exc
+        except (httpx.ConnectError, httpx.NetworkError, httpx.HTTPError) as exc:
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
+            raise ErpUpstreamError(
+                f"Mock ERP service is unreachable ({type(exc).__name__}).",
+                http_status=503,
+                upstream_code="ERP_UNAVAILABLE",
+                duration_ms=elapsed_ms,
+            ) from exc
+
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        parsed_body: Any = None
+        try:
+            parsed_body = response.json()
+        except ValueError:
+            parsed_body = None
+
+        if response.status_code < 200 or response.status_code >= 300:
+            upstream_code: str | None = None
+            upstream_msg = f"Mock ERP returned HTTP {response.status_code} for '{path}'."
+            if isinstance(parsed_body, dict):
+                if isinstance(parsed_body.get("code"), str):
+                    upstream_code = parsed_body["code"]
+                if isinstance(parsed_body.get("message"), str) and parsed_body["message"].strip():
+                    upstream_msg = parsed_body["message"].strip()
+            raise ErpUpstreamError(
+                _sanitize_error_message(upstream_msg),
+                http_status=response.status_code,
+                upstream_code=upstream_code,
+                upstream_body=parsed_body if isinstance(parsed_body, dict) else None,
+                duration_ms=elapsed_ms,
+            )
+
+        if not isinstance(parsed_body, dict):
+            raise ErpUpstreamError(
+                f"Mock ERP returned unexpected response body for '{path}'.",
+                http_status=response.status_code,
+                upstream_code="ERP_INVALID_RESPONSE",
+                duration_ms=elapsed_ms,
+            )
+
+        return response.status_code, parsed_body, elapsed_ms
+
+    def register_purchase_order(
+        self,
+        payload: dict[str, Any],
+        *,
+        idempotency_key: str,
+        simulate_failure: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """Register a purchase order in Mock ERP using an RFC 4122 UUID Idempotency-Key."""
+        headers: dict[str, str] = {"Idempotency-Key": idempotency_key}
+        if simulate_failure:
+            headers["X-ERP-Simulate-Failure"] = simulate_failure
+        http_status, body, _ = self._request_write_json(
+            "POST",
+            "/erp/v1/purchase-orders",
+            json_body=payload,
+            extra_headers=headers,
+        )
+        return http_status, body
+
+    def record_purchase_price(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Record confirmed supplier unit cost in Mock ERP purchase price history."""
+        _, body, _ = self._request_write_json(
+            "POST",
+            "/erp/v1/purchase-prices",
+            json_body=payload,
+        )
+        return body
+
+    def reserve_inventory(self, items: list[dict[str, Any]]) -> dict[str, Any]:
+        """Reserve available inventory quantities in Mock ERP atomically."""
+        _, body, _ = self._request_write_json(
+            "POST",
+            "/erp/v1/inventory/reserve",
+            json_body={"items": items},
+        )
+        return body
+
+    def release_inventory(self, items: list[dict[str, Any]]) -> dict[str, Any]:
+        """Release reserved inventory quantities in Mock ERP."""
+        _, body, _ = self._request_write_json(
+            "POST",
+            "/erp/v1/inventory/release",
+            json_body={"items": items},
+        )
+        return body
+
+    def configure_fault_injection(
+        self,
+        target_endpoint: str,
+        fail_next_n: int,
+        status_code: int = 503,
+        delay_seconds: float = 0.0,
+    ) -> dict[str, Any]:
+        """Configure Mock ERP stateful fault injection rule (simulation mode only)."""
+        _, body, _ = self._request_write_json(
+            "POST",
+            "/erp/v1/admin/fault-injection",
+            json_body={
+                "target_endpoint": target_endpoint,
+                "fail_next_n": fail_next_n,
+                "status_code": status_code,
+                "delay_seconds": delay_seconds,
+            },
+        )
+        return body
+
+    def get_fault_injection_status(self) -> dict[str, Any]:
+        """Fetch active Mock ERP fault injection rules."""
+        _, body, _ = self._request_write_json("GET", "/erp/v1/admin/fault-injection")
+        return body
+
     def sync_master_data(
         self,
         db: Session,
         triggered_by: int | None = None,
+        retry_count: int = 0,
     ) -> dict[str, Any]:
         """Synchronize products and suppliers from Mock ERP while preserving product_trade_meta."""
-        return sync_master_data(db=db, triggered_by=triggered_by, erp_client=self)
+        return sync_master_data(
+            db=db,
+            triggered_by=triggered_by,
+            erp_client=self,
+            retry_count=retry_count,
+        )
+
+
+def sync_purchase_order_to_erp(
+    db: Session,
+    *,
+    po: PurchaseOrder,
+    items: list[PurchaseOrderItem],
+    triggered_by: int | None,
+    erp_client: ErpClient,
+    previous_retry_count: int = 0,
+) -> tuple[PurchaseOrder, bool]:
+    """Push a local PurchaseOrder to Mock ERP using its immutable UUID idempotency_key.
+
+    On 200/201: transitions PO to ERP_SYNCED, persists PO_REGISTER SUCCESS log, and
+    records each line item unit_cost to Mock ERP purchase price history.
+    On 5xx/network/timeout/4xx error: transitions PO to ERP_SYNC_FAILED, persists
+    PO_REGISTER FAILED log, and returns (po, False) without raising HTTP 500.
+    """
+    ordered_items = sorted(items, key=lambda row: (row.line_no, row.id))
+    supplier_code = po.erp_supplier_code or f"SUP-{po.erp_supplier_id:03d}"
+    currency = po.currency.strip() if po.currency else "USD"
+    po_payload: dict[str, Any] = {
+        "external_po_no": po.po_no,
+        "erp_supplier_code": supplier_code,
+        "currency": currency,
+        "total_amount": _format_money_str(po.total_amount),
+        "expected_delivery_date": (
+            po.expected_delivery_date.isoformat()
+            if po.expected_delivery_date is not None
+            else None
+        ),
+        "items": [
+            {
+                "part_number": item.part_number,
+                "quantity": int(item.quantity),
+                "unit_cost": _format_money_str(item.unit_cost),
+            }
+            for item in ordered_items
+        ],
+    }
+
+    started = time.perf_counter()
+    try:
+        http_status, resp_body = erp_client.register_purchase_order(
+            po_payload,
+            idempotency_key=str(po.idempotency_key),
+        )
+        duration_ms = int((time.perf_counter() - started) * 1000)
+    except (ErpUpstreamError, AppError) as exc:
+        duration_ms = (
+            exc.duration_ms
+            if isinstance(exc, ErpUpstreamError) and exc.duration_ms is not None
+            else int((time.perf_counter() - started) * 1000)
+        )
+        err_http_status: int | None = None
+        resp_payload: dict[str, Any] | None = None
+        if isinstance(exc, ErpUpstreamError):
+            err_http_status = exc.http_status
+            resp_payload = exc.upstream_body if isinstance(exc.upstream_body, dict) else None
+        elif isinstance(exc.details, dict) and isinstance(exc.details.get("upstream_status"), int):
+            err_http_status = int(exc.details["upstream_status"])
+
+        sanitized_msg = _sanitize_error_message(exc.message)
+        po.status = "ERP_SYNC_FAILED"
+        db.add(po)
+        failed_log = ErpSyncLog(
+            sync_type="PO_REGISTER",
+            direction="PUSH",
+            entity_type="PURCHASE_ORDER",
+            entity_id=po.id,
+            idempotency_key=po.idempotency_key,
+            request_payload=po_payload,
+            response_payload=resp_payload,
+            http_status=err_http_status,
+            status="FAILED",
+            retry_count=previous_retry_count,
+            error_message=sanitized_msg,
+            duration_ms=duration_ms,
+            triggered_by=triggered_by,
+        )
+        db.add(failed_log)
+        db.commit()
+        db.refresh(po)
+        db.refresh(failed_log)
+        po._last_sync_meta = {  # type: ignore[attr-defined]
+            "sync_log_id": failed_log.id,
+            "idempotent_replay": False,
+            "retry_count": previous_retry_count,
+            "purchase_price_recorded_to_erp": False,
+            "error_message": sanitized_msg,
+        }
+        return po, False
+
+    erp_po_no = str(resp_body.get("erp_po_no") or "").strip() or po.erp_po_no
+    raw_erp_po_id = resp_body.get("erp_po_id")
+    idempotent_replay = bool(resp_body.get("idempotent_replay", False))
+
+    po.status = "ERP_SYNCED"
+    po.erp_po_no = erp_po_no
+    if isinstance(raw_erp_po_id, int):
+        po.erp_po_id = raw_erp_po_id
+    po.erp_synced_at = datetime.now(UTC)
+    db.add(po)
+
+    po_log = ErpSyncLog(
+        sync_type="PO_REGISTER",
+        direction="PUSH",
+        entity_type="PURCHASE_ORDER",
+        entity_id=po.id,
+        idempotency_key=po.idempotency_key,
+        request_payload=po_payload,
+        response_payload=resp_body,
+        http_status=http_status,
+        status="SUCCESS",
+        retry_count=previous_retry_count,
+        error_message=None,
+        duration_ms=duration_ms,
+        triggered_by=triggered_by,
+    )
+    db.add(po_log)
+    db.commit()
+    db.refresh(po)
+    db.refresh(po_log)
+
+    # Record each line item's unit cost into Mock ERP purchase price history on first sync only.
+    # On idempotent_replay, Mock ERP already stored the price history during initial registration.
+    all_prices_ok = bool(ordered_items)
+    if not idempotent_replay:
+        for item in ordered_items:
+            price_req: dict[str, Any] = {
+                "part_number": item.part_number,
+                "erp_supplier_code": supplier_code,
+                "unit_price": _format_money_str(item.unit_cost),
+                "currency": currency,
+            }
+            if erp_po_no:
+                price_req["source_erp_po_no"] = erp_po_no
+
+            log_req_payload: dict[str, object] = {
+                **price_req,
+                "case_item_id": item.case_item_id,
+                "po_no": po.po_no,
+            }
+            price_started = time.perf_counter()
+            try:
+                price_resp = erp_client.record_purchase_price(price_req)
+                price_ms = int((time.perf_counter() - price_started) * 1000)
+                db.add(
+                    ErpSyncLog(
+                        sync_type="PRICE_HISTORY_UPDATE",
+                        direction="PUSH",
+                        entity_type="PURCHASE_ORDER",
+                        entity_id=po.id,
+                        idempotency_key=None,
+                        request_payload=log_req_payload,
+                        response_payload=price_resp,
+                        http_status=201,
+                        status="SUCCESS",
+                        retry_count=0,
+                        error_message=None,
+                        duration_ms=price_ms,
+                        triggered_by=triggered_by,
+                    )
+                )
+            except (ErpUpstreamError, AppError) as price_exc:
+                all_prices_ok = False
+                price_ms = (
+                    price_exc.duration_ms
+                    if isinstance(price_exc, ErpUpstreamError)
+                    and price_exc.duration_ms is not None
+                    else int((time.perf_counter() - price_started) * 1000)
+                )
+                price_status = (
+                    price_exc.http_status if isinstance(price_exc, ErpUpstreamError) else None
+                )
+                db.add(
+                    ErpSyncLog(
+                        sync_type="PRICE_HISTORY_UPDATE",
+                        direction="PUSH",
+                        entity_type="PURCHASE_ORDER",
+                        entity_id=po.id,
+                        idempotency_key=None,
+                        request_payload=log_req_payload,
+                        response_payload=(
+                            price_exc.upstream_body
+                            if isinstance(price_exc, ErpUpstreamError)
+                            and isinstance(price_exc.upstream_body, dict)
+                            else None
+                        ),
+                        http_status=price_status,
+                        status="FAILED",
+                        retry_count=0,
+                        error_message=_sanitize_error_message(price_exc.message),
+                        duration_ms=price_ms,
+                        triggered_by=triggered_by,
+                    )
+                )
+        db.commit()
+
+    po._last_sync_meta = {  # type: ignore[attr-defined]
+        "sync_log_id": po_log.id,
+        "idempotent_replay": idempotent_replay,
+        "retry_count": previous_retry_count,
+        "purchase_price_recorded_to_erp": all_prices_ok,
+        "error_message": None,
+    }
+    return po, True
 
 
 def get_erp_client() -> ErpClient:
@@ -321,6 +717,7 @@ def sync_master_data(
     db: Session,
     triggered_by: int | None = None,
     erp_client: ErpClient | None = None,
+    retry_count: int = 0,
 ) -> dict[str, Any]:
     """Pull product and supplier master data from Mock ERP into products_cache and erp_sync_logs.
 
@@ -355,7 +752,7 @@ def sync_master_data(
             response_payload=None,
             http_status=int(upstream_status) if isinstance(upstream_status, int) else None,
             status="FAILED",
-            retry_count=0,
+            retry_count=retry_count,
             error_message=exc.message,
             duration_ms=int(duration) if isinstance(duration, int) else None,
             triggered_by=triggered_by,
@@ -492,7 +889,7 @@ def sync_master_data(
             },
             http_status=prod_http_status,
             status="SUCCESS",
-            retry_count=0,
+            retry_count=retry_count,
             error_message=None,
             duration_ms=prod_duration_ms,
             triggered_by=triggered_by,
@@ -511,7 +908,7 @@ def sync_master_data(
             response_payload=None,
             http_status=prod_http_status,
             status="FAILED",
-            retry_count=0,
+            retry_count=retry_count,
             error_message=str(exc),
             duration_ms=prod_duration_ms,
             triggered_by=triggered_by,
@@ -567,7 +964,7 @@ def sync_master_data(
             },
             http_status=sup_http_status,
             status="SUCCESS",
-            retry_count=0,
+            retry_count=retry_count,
             error_message=None,
             duration_ms=sup_duration_ms,
             triggered_by=triggered_by,
@@ -593,7 +990,7 @@ def sync_master_data(
             response_payload=None,
             http_status=int(upstream_status) if isinstance(upstream_status, int) else None,
             status="FAILED",
-            retry_count=0,
+            retry_count=retry_count,
             error_message=err_msg,
             duration_ms=sup_duration_ms,
             triggered_by=triggered_by,

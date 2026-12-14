@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -29,6 +30,7 @@ from app.models.agent import AgentRun, AgentToolCall, EmailDraft, PendingClarifi
 from app.models.cases import Document, RfqCase, RfqCaseItem
 from app.models.enums import CaseStatus, ClarificationStatus, QuotationStatus, SupplierRfqStatus
 from app.models.master import Customer, ProductCache, ProductTradeMeta, User
+from app.models.operations import ErpSyncLog
 from app.models.procurement import SupplierQuote, SupplierQuoteItem, SupplierRfq
 from app.models.trade_docs import (
     CommercialInvoice,
@@ -38,7 +40,7 @@ from app.models.trade_docs import (
     QuotationItem,
 )
 from app.routers.invoices import serialize_invoice
-from app.routers.purchase_orders import serialize_purchase_order
+from app.routers.purchase_orders import load_po_sync_metadata, serialize_purchase_order
 from app.routers.quotations import serialize_quotation
 from app.schemas.agent import AgentToolCallResponse
 from app.schemas.cases import (
@@ -81,7 +83,7 @@ from app.services.agent_service import (
 )
 from app.services.comparison_service import compare_supplier_quotes, select_supplier_quote
 from app.services.email_draft_service import create_email_draft
-from app.services.erp_client import ErpClient, get_erp_client
+from app.services.erp_client import ErpClient, ErpUpstreamError, get_erp_client
 from app.services.extraction_service import (
     DocumentExtractionService,
     get_extraction_service,
@@ -96,6 +98,7 @@ from app.services.pricing_service import (
     generate_case_no,
     generate_srfq_no,
     get_setting_int,
+    is_postgresql,
     q2,
 )
 from app.services.rag_service import EmbeddingDriver, get_embedding_driver
@@ -399,6 +402,7 @@ def _build_case_detail(db: Session, case: RfqCase) -> CaseDetailResponse:
             .order_by(PurchaseOrderItem.line_no.asc())
         ).scalars():
             po_items_map.setdefault(poi.purchase_order_id, []).append(poi)
+    po_error_by_id, po_price_recorded_by_id = load_po_sync_metadata(db, pos)
 
     invoices = list(
         db.execute(
@@ -492,7 +496,13 @@ def _build_case_detail(db: Session, case: RfqCase) -> CaseDetailResponse:
         supplier_quotes=supplier_quotes,
         quotations=[serialize_quotation(q, quo_items_map.get(q.id, [])) for q in quotations],
         purchase_orders=[
-            serialize_purchase_order(po, po_items_map.get(po.id, [])) for po in pos
+            serialize_purchase_order(
+                po,
+                po_items_map.get(po.id, []),
+                erp_error_message=po_error_by_id.get(po.id),
+                purchase_price_recorded_to_erp=po_price_recorded_by_id.get(po.id, False),
+            )
+            for po in pos
         ],
         invoices=[
             serialize_invoice(
@@ -1620,6 +1630,7 @@ def select_case_supplier_quote(
     payload: SupplierQuoteSelectRequest,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    erp_client: ErpClient = Depends(get_erp_client),
 ) -> SupplierQuoteSelectResponse:
     """Human-only confirmation of supplier selection (SINGLE or SPLIT)."""
     selections = (
@@ -1635,6 +1646,7 @@ def select_case_supplier_quote(
         item_selections=selections,
         selection_reason=payload.selection_reason,
         current_user=current_user,
+        erp_client=erp_client,
     )
     return SupplierQuoteSelectResponse.model_validate(result)
 
@@ -1644,9 +1656,15 @@ def confirm_case_order(
     case_id: int,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    erp_client: ErpClient = Depends(get_erp_client),
 ) -> ConfirmOrderResponse:
-    """Human-only order confirmation transitioning APPROVED -> ORDERED."""
-    case = _get_case_or_404(db, case_id)
+    """Human-only order confirmation transitioning APPROVED -> ORDERED with ERP stock reserve."""
+    case_stmt = select(RfqCase).where(RfqCase.id == case_id)
+    if is_postgresql(db):
+        case_stmt = case_stmt.with_for_update()
+    case = db.execute(case_stmt).scalar_one_or_none()
+    if case is None:
+        raise NotFoundError(f"RFQ case {case_id} was not found.", details={"case_id": case_id})
     validate_case_transition(
         db,
         case,
@@ -1669,6 +1687,98 @@ def confirm_case_order(
             code="NO_APPROVED_QUOTATION",
             details={"case_id": case.id},
         )
+
+    # Reserve INVENTORY-fulfilled items in Mock ERP before finalizing ORDERED status.
+    inventory_rows = db.execute(
+        select(RfqCaseItem, ProductCache)
+        .join(ProductCache, ProductCache.id == RfqCaseItem.product_cache_id)
+        .where(
+            RfqCaseItem.case_id == case.id,
+            RfqCaseItem.fulfillment_source == "INVENTORY",
+        )
+        .order_by(RfqCaseItem.line_no.asc(), RfqCaseItem.id.asc())
+    ).all()
+
+    if inventory_rows:
+        qty_by_part: dict[str, int] = {}
+        for case_item, product in inventory_rows:
+            qty_by_part[product.part_number] = (
+                qty_by_part.get(product.part_number, 0) + int(case_item.quantity)
+            )
+        reserve_items = [
+            {"part_number": pn, "quantity": qty}
+            for pn, qty in sorted(qty_by_part.items())
+        ]
+        req_payload: dict[str, object] = {
+            "action": "RESERVE",
+            "case_no": case.case_no,
+            "items": reserve_items,
+        }
+        started = time.perf_counter()
+        try:
+            reserve_resp = erp_client.reserve_inventory(reserve_items)
+            duration_ms = int((time.perf_counter() - started) * 1000)
+            db.add(
+                ErpSyncLog(
+                    sync_type="INVENTORY_CHECK",
+                    direction="PUSH",
+                    entity_type="RFQ_CASE",
+                    entity_id=case.id,
+                    request_payload=req_payload,
+                    response_payload=reserve_resp,
+                    http_status=200,
+                    status="SUCCESS",
+                    retry_count=0,
+                    error_message=None,
+                    duration_ms=duration_ms,
+                    triggered_by=current_user.id,
+                )
+            )
+        except (ErpUpstreamError, AppError) as exc:
+            duration_ms = (
+                exc.duration_ms
+                if isinstance(exc, ErpUpstreamError) and exc.duration_ms is not None
+                else int((time.perf_counter() - started) * 1000)
+            )
+            http_status = exc.http_status if isinstance(exc, ErpUpstreamError) else None
+            upstream_code = exc.upstream_code if isinstance(exc, ErpUpstreamError) else exc.code
+            resp_payload = (
+                exc.upstream_body
+                if isinstance(exc, ErpUpstreamError) and isinstance(exc.upstream_body, dict)
+                else None
+            )
+            db.add(
+                ErpSyncLog(
+                    sync_type="INVENTORY_CHECK",
+                    direction="PUSH",
+                    entity_type="RFQ_CASE",
+                    entity_id=case.id,
+                    request_payload=req_payload,
+                    response_payload=resp_payload,
+                    http_status=http_status,
+                    status="FAILED",
+                    retry_count=0,
+                    error_message=exc.message,
+                    duration_ms=duration_ms,
+                    triggered_by=current_user.id,
+                )
+            )
+            if http_status == 409 and upstream_code == "INSUFFICIENT_INVENTORY":
+                db.commit()
+                conflict_details = (
+                    resp_payload.get("details", {}) if isinstance(resp_payload, dict) else {}
+                )
+                raise ConflictError(
+                    exc.message,
+                    code="INSUFFICIENT_INVENTORY",
+                    details=conflict_details,
+                ) from exc
+            logger.warning(
+                "ERP inventory reservation unavailable for case %s; "
+                "proceeding with order confirmation: %s",
+                case.case_no,
+                exc.message,
+            )
 
     now_utc = datetime.now(UTC)
     case.status = CaseStatus.ORDERED
@@ -1703,9 +1813,16 @@ def cancel_case(
     payload: CancelCaseRequest,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    erp_client: ErpClient = Depends(get_erp_client),
 ) -> CancelCaseResponse:
     """Human-only case cancellation (ORDERED + ERP_SYNCED PO requires MANAGER role)."""
-    case = _get_case_or_404(db, case_id)
+    case_stmt = select(RfqCase).where(RfqCase.id == case_id)
+    if is_postgresql(db):
+        case_stmt = case_stmt.with_for_update()
+    case = db.execute(case_stmt).scalar_one_or_none()
+    if case is None:
+        raise NotFoundError(f"RFQ case {case_id} was not found.", details={"case_id": case_id})
+
     validate_case_transition(
         db,
         case,
@@ -1714,8 +1831,88 @@ def cancel_case(
         is_agent=False,
     )
 
+    previous_status = case.status
+    if previous_status == CaseStatus.ORDERED:
+        inventory_rows = db.execute(
+            select(RfqCaseItem, ProductCache)
+            .join(ProductCache, ProductCache.id == RfqCaseItem.product_cache_id)
+            .where(
+                RfqCaseItem.case_id == case.id,
+                RfqCaseItem.fulfillment_source == "INVENTORY",
+            )
+            .order_by(RfqCaseItem.line_no.asc(), RfqCaseItem.id.asc())
+        ).all()
+        if inventory_rows:
+            qty_by_part: dict[str, int] = {}
+            for case_item, product in inventory_rows:
+                qty_by_part[product.part_number] = (
+                    qty_by_part.get(product.part_number, 0) + int(case_item.quantity)
+                )
+            release_items = [
+                {"part_number": pn, "quantity": qty}
+                for pn, qty in sorted(qty_by_part.items())
+            ]
+            req_payload: dict[str, object] = {
+                "action": "RELEASE",
+                "case_no": case.case_no,
+                "items": release_items,
+            }
+            started = time.perf_counter()
+            try:
+                release_resp = erp_client.release_inventory(release_items)
+                duration_ms = int((time.perf_counter() - started) * 1000)
+                db.add(
+                    ErpSyncLog(
+                        sync_type="INVENTORY_CHECK",
+                        direction="PUSH",
+                        entity_type="RFQ_CASE",
+                        entity_id=case.id,
+                        request_payload=req_payload,
+                        response_payload=release_resp,
+                        http_status=200,
+                        status="SUCCESS",
+                        retry_count=0,
+                        error_message=None,
+                        duration_ms=duration_ms,
+                        triggered_by=current_user.id,
+                    )
+                )
+            except (ErpUpstreamError, AppError) as exc:
+                duration_ms = (
+                    exc.duration_ms
+                    if isinstance(exc, ErpUpstreamError) and exc.duration_ms is not None
+                    else int((time.perf_counter() - started) * 1000)
+                )
+                http_status = exc.http_status if isinstance(exc, ErpUpstreamError) else None
+                resp_payload = (
+                    exc.upstream_body
+                    if isinstance(exc, ErpUpstreamError) and isinstance(exc.upstream_body, dict)
+                    else None
+                )
+                db.add(
+                    ErpSyncLog(
+                        sync_type="INVENTORY_CHECK",
+                        direction="PUSH",
+                        entity_type="RFQ_CASE",
+                        entity_id=case.id,
+                        request_payload=req_payload,
+                        response_payload=resp_payload,
+                        http_status=http_status,
+                        status="FAILED",
+                        retry_count=0,
+                        error_message=exc.message,
+                        duration_ms=duration_ms,
+                        triggered_by=current_user.id,
+                    )
+                )
+                logger.warning(
+                    "ERP inventory release unavailable for cancelled case %s: %s",
+                    case.case_no,
+                    exc.message,
+                )
+
     now_utc = datetime.now(UTC)
-    case.previous_status = case.status
+    case.previous_status = previous_status
     case.status = CaseStatus.CANCELLED
     case.cancel_reason = payload.cancel_reason
     case.cancelled_by = current_user.id

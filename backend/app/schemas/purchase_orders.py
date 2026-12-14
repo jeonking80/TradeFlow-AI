@@ -38,10 +38,21 @@ class PurchaseOrderResponse(BaseModel):
     idempotency_key: str
     status: str
     erp_po_no: str | None
+    erp_synced_at: datetime | None = None
+    erp_error_message: str | None = None
+    purchase_price_recorded_to_erp: bool = False
     expected_delivery_date: date | None
     notes: str | None
     items: list[PurchaseOrderItemResponse]
     created_at: datetime
+
+
+class PurchaseOrderSyncResponse(PurchaseOrderResponse):
+    """Response returned after POST /api/v1/purchase-orders/{po_id}/sync-erp."""
+
+    idempotent_replay: bool = False
+    retry_count: int = 0
+    sync_log_id: int | None = None
 
 
 class PurchaseOrderCreateResponse(PurchaseOrderResponse):

@@ -1146,7 +1146,13 @@ def test_index_sample_knowledge_script_maps_five_distinct_categories_and_cli_no_
     import importlib.util
     import sys
 
-    script_path = Path(__file__).resolve().parents[2] / "scripts" / "index_sample_knowledge.py"
+    resolved = Path(__file__).resolve()
+    script_candidates = (
+        resolved.parents[2] / "scripts" / "index_sample_knowledge.py",
+        resolved.parents[1] / "scripts" / "index_sample_knowledge.py",
+        Path("/app/scripts/index_sample_knowledge.py"),
+    )
+    script_path = next((p for p in script_candidates if p.is_file()), script_candidates[0])
     spec = importlib.util.spec_from_file_location("index_sample_knowledge", script_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)

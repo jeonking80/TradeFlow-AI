@@ -355,7 +355,7 @@ export interface SystemSettings {
 }
 
 // ---------------------------------------------------------------------------
-// Documents & OCR Review (STEP 4 — /api/v1/documents)
+// Documents & OCR Review (/api/v1/documents)
 // ---------------------------------------------------------------------------
 
 export type DocumentType = "CUSTOMER_RFQ" | "SUPPLIER_QUOTE" | "KNOWLEDGE_DOC";
@@ -485,7 +485,7 @@ export interface DocumentReviewResponse {
 }
 
 // ---------------------------------------------------------------------------
-// Trade Cases, Procurement, Quotations, POs & Invoices (STEP 5)
+// Trade Cases, Procurement, Quotations, POs & Invoices
 // ---------------------------------------------------------------------------
 
 export type FulfillmentSource = "PENDING" | "INVENTORY" | "PROCUREMENT";
@@ -963,6 +963,8 @@ export interface PurchaseOrderResponse {
   erp_po_id?: number | null;
   erp_po_no: string | null;
   erp_synced_at?: string | null;
+  erp_error_message?: string | null;
+  purchase_price_recorded_to_erp?: boolean;
   expected_delivery_date?: string | null;
   delivery_terms?: string | null;
   payment_terms?: string | null;
@@ -1351,4 +1353,188 @@ export interface KnowledgeQueryResponse {
   closest_document_title?: string | null;
   closest_document_name?: string | null;
 }
+
+// ---------------------------------------------------------------------------
+// Analytics & Dashboard (/api/v1/analytics)
+// ---------------------------------------------------------------------------
+
+export interface AnalyticsActivityItem {
+  case_id: number;
+  case_no: string;
+  title: string;
+  customer_name: string | null;
+  case_status: CaseStatus;
+  updated_at: string;
+}
+
+export interface AnalyticsSummaryResponse {
+  period: string;
+  new_rfq_count: number;
+  pending_approval_count: number;
+  needs_clarification_count: number;
+  waiting_supplier_quotes_count: number;
+  auto_processed_count: number;
+  ordered_or_invoiced_amount: string;
+  quoted_total_amount: string;
+  win_rate_percent: string;
+  avg_gross_margin_rate: string;
+  recent_activities: AnalyticsActivityItem[];
+  action_required_cases: AnalyticsActivityItem[];
+}
+
+export interface MonthlyTrendItem {
+  month: string; // "YYYY-MM"
+  quoted_count: number;
+  quoted_amount: string;
+  ordered_count: number;
+  ordered_amount: string;
+  cancelled_count: number;
+  win_rate_percent: string;
+}
+
+export interface MonthlyTrendsResponse {
+  months: number;
+  items: MonthlyTrendItem[];
+}
+
+export interface ClarificationBreakdownItem {
+  clarification_type: ClarificationType | string;
+  count: number;
+}
+
+export interface ToolPerformanceStat {
+  tool_name: string;
+  total_calls: number;
+  success_calls: number;
+  failed_calls: number;
+  blocked_calls: number;
+  success_rate_percent: string;
+  avg_duration_ms: number | null;
+}
+
+export interface AgentPerformanceResponse {
+  total_runs: number;
+  completed_runs: number;
+  paused_runs: number;
+  failed_runs: number;
+  avg_steps_per_run: string | number;
+  clarification_breakdown: ClarificationBreakdownItem[];
+  tool_stats: ToolPerformanceStat[];
+}
+
+// ---------------------------------------------------------------------------
+// Automation Inbox & RPA Jobs (/api/v1/automation)
+// ---------------------------------------------------------------------------
+
+export type AutomationInboxType = "CUSTOMER_RFQ" | "SUPPLIER_QUOTE";
+
+export type AutomationJobType =
+  | "WATCH_CUSTOMER_RFQ"
+  | "WATCH_SUPPLIER_QUOTE"
+  | "ERP_SCHEDULED_SYNC"
+  | "PLAYWRIGHT_ERP_CHECK"
+  | "CUSTOMER_RFQ"
+  | "SUPPLIER_QUOTE";
+
+export type AutomationJobStatus =
+  | "QUEUED"
+  | "RUNNING"
+  | "SUCCEEDED"
+  | "SKIPPED_DUPLICATE"
+  | "FAILED";
+
+export interface AutomationDropResponse {
+  job_id: number;
+  job_type: AutomationJobType | string;
+  file_name: string;
+  file_hash_sha256: string;
+  status: AutomationJobStatus;
+  document_id: number | null;
+  case_id: number | null;
+  case_no: string | null;
+  existing_document_id: number | null;
+  existing_case_id: number | null;
+  agent_run_id: number | null;
+  message: string;
+}
+
+export interface AutomationScanInboxResponse {
+  scanned_dir: string;
+  scanned_files: number;
+  succeeded_count: number;
+  skipped_duplicate_count: number;
+  failed_count: number;
+  jobs: AutomationDropResponse[];
+}
+
+export interface AutomationJobItem {
+  id?: number;
+  job_id?: number;
+  job_type: AutomationJobType | string;
+  file_name?: string | null;
+  watched_file_path?: string | null;
+  file_hash_sha256?: string | null;
+  file_sha256?: string | null;
+  status: AutomationJobStatus;
+  document_id: number | null;
+  case_id: number | null;
+  case_no?: string | null;
+  attempt_count?: number;
+  result_summary?: string | null;
+  result_summary_json?: Record<string, unknown> | null;
+  error_message?: string | null;
+  started_at?: string | null;
+  finished_at?: string | null;
+  created_at: string;
+}
+
+export interface AutomationJobListResponse {
+  items: AutomationJobItem[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+}
+
+// ---------------------------------------------------------------------------
+// ERP Fault Simulation & Sync Retry (/api/v1/erp, /api/v1/purchase-orders)
+// ---------------------------------------------------------------------------
+
+export interface ErpFaultRuleItem {
+  target_endpoint: string;
+  remaining_failures: number;
+  status_code: number;
+  delay_seconds?: number;
+}
+
+export interface ErpFaultSimulationStatus {
+  simulation_enabled: boolean;
+  rules: ErpFaultRuleItem[];
+}
+
+export interface ErpFaultSimulationRequest {
+  target_endpoint: string;
+  fail_next_n: number;
+  status_code: 500 | 502 | 503 | 504;
+  delay_seconds?: number;
+}
+
+export interface ErpSyncLogRetryResponse {
+  retried_log_id: number;
+  new_log_id: number | null;
+  sync_type: ErpSyncType | string;
+  status: ErpSyncStatus | string;
+  idempotency_key: string | null;
+  retry_count: number;
+  erp_po_no: string | null;
+  idempotent_replay: boolean;
+  message: string;
+}
+
+export interface PurchaseOrderSyncErpResponse extends PurchaseOrderResponse {
+  idempotent_replay?: boolean;
+  retry_count?: number;
+  sync_log_id?: number | null;
+}
+
 

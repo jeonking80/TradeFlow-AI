@@ -7,7 +7,15 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app.db import init_db
-from app.routers import health, inventory, products, purchase_prices, suppliers
+from app.routers import (
+    admin,
+    health,
+    inventory,
+    products,
+    purchase_orders,
+    purchase_prices,
+    suppliers,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -99,3 +107,5 @@ app.include_router(products.router, prefix="/erp/v1")
 app.include_router(inventory.router, prefix="/erp/v1")
 app.include_router(suppliers.router, prefix="/erp/v1")
 app.include_router(purchase_prices.router, prefix="/erp/v1")
+app.include_router(purchase_orders.router, prefix="/erp/v1")
+app.include_router(admin.router, prefix="/erp/v1")

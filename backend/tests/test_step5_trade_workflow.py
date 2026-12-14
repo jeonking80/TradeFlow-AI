@@ -448,7 +448,7 @@ def test_full_procurement_flow_pricing_and_4_pdfs(
     )
     assert po_res.status_code == 201, po_res.text
     po_body = po_res.json()
-    assert po_body["status"] == "CREATED"
+    assert po_body["status"] in ("ERP_SYNCED", "ERP_SYNC_FAILED")
     assert po_body["total_amount"] == "3040.00"
     assert po_body["excluded_inventory_item_count"] == 0
     assert len(po_body["purchase_orders"]) == 1

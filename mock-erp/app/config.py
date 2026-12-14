@@ -29,6 +29,11 @@ class Settings(BaseSettings):
             return value.replace("postgresql://", "postgresql+psycopg://", 1)
         return value
 
+    @property
+    def erp_simulation_enabled(self) -> bool:
+        """Return whether fault-injection simulation hooks are enabled."""
+        return self.ERP_SIMULATION_ENABLED
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:

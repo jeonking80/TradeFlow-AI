@@ -7,7 +7,9 @@ from app.config import get_settings
 from app.core.errors import RequestIDMiddleware, register_exception_handlers
 from app.routers import (
     agent,
+    analytics,
     auth,
+    automation,
     cases,
     customers,
     documents,
@@ -65,6 +67,8 @@ def create_app() -> FastAPI:
     app.include_router(agent.router, prefix=api_prefix)
     app.include_router(knowledge.router, prefix=api_prefix)
     app.include_router(erp.router, prefix=api_prefix)
+    app.include_router(automation.router, prefix=api_prefix)
+    app.include_router(analytics.router, prefix=api_prefix)
     app.include_router(settings.router, prefix=api_prefix)
 
     return app
