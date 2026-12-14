@@ -20,7 +20,10 @@ import {
   ShieldCheck,
 } from "lucide-react";
 
-import { formatApiError } from "@/components/cases/helpers";
+import {
+  formatAgentStopReason,
+  formatApiError,
+} from "@/components/cases/helpers";
 import { ApiError, apiFetch } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import type {
@@ -65,14 +68,13 @@ interface SupplierOption {
 }
 
 const CLARIFICATION_TYPE_LABELS: Record<ClarificationType, string> = {
-  NEW_CUSTOMER: "신규 거래처 확인 (NEW_CUSTOMER)",
-  PRODUCT_MISMATCH: "품목 불일치 선택 (PRODUCT_MISMATCH)",
-  UNREGISTERED_PRICE_OR_SUPPLIER:
-    "공급업체·단가 미등록 (UNREGISTERED_PRICE_OR_SUPPLIER)",
-  ORIGIN_MISMATCH: "원산지 불일치 확인 (ORIGIN_MISMATCH)",
-  INCOTERMS_SURCHARGE: "인코텀즈 부대비용 확인 (INCOTERMS_SURCHARGE)",
-  OCR_UNCERTAIN: "OCR 추출 불확실 확인 (OCR_UNCERTAIN)",
-  OTHER: "담당자 확인 요청 (OTHER)",
+  NEW_CUSTOMER: "신규 거래처 확인",
+  PRODUCT_MISMATCH: "품목 불일치 선택",
+  UNREGISTERED_PRICE_OR_SUPPLIER: "공급업체·단가 미등록",
+  ORIGIN_MISMATCH: "원산지 불일치 확인",
+  INCOTERMS_SURCHARGE: "인코텀즈 부대비용 확인",
+  OCR_UNCERTAIN: "문서 인식 불확실 확인",
+  OTHER: "담당자 확인 요청",
 };
 
 function formatSimilarityPercent(raw: unknown): string | null {
@@ -169,9 +171,9 @@ function formatResumeError(err: unknown, fallback: string): string {
       err.code === "GEMINI_API_KEY_NOT_CONFIGURED" ||
       err.code === "LLM_NOT_CONFIGURED"
     ) {
-      return `Gemini API 키가 설정되지 않아 Agent를 재개할 수 없습니다 (${err.code}). 백엔드 GEMINI_API_KEY 설정을 확인해 주세요.`;
+      return "AI 모델 API 키가 설정되지 않아 Agent를 재개할 수 없습니다. 시스템 환경 설정을 확인해 주세요.";
     }
-    return `${err.code}: ${err.message}`;
+    return err.message || fallback;
   }
   return formatApiError(err, fallback);
 }
@@ -458,7 +460,7 @@ export function HumanPauseCard({
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <h4 className="text-xs font-bold text-sky-950">
-                  공급업체 회신 대기 중 (WAITING_SUPPLIER_QUOTES)
+                  공급업체 회신 대기 중
                 </h4>
                 {srfqCount !== null && quoteCount !== null && (
                   <span className="rounded-full border border-sky-200 bg-white px-2 py-0.5 font-mono text-[10px] font-semibold text-sky-800">
@@ -469,8 +471,8 @@ export function HumanPauseCard({
               <p className="mt-1 text-xs leading-relaxed text-sky-900">
                 부족 품목에 대한 공급업체 견적 요청서(SRFQ) 초안이 생성되어
                 Agent가 일시정지되었습니다. 거래 건 상세의{" "}
-                <strong>Supplier Quotes</strong> 탭에서 공급업체 회신 PDF를
-                업로드·선정한 뒤 Agent를 재개하세요.
+                <strong>공급업체 견적</strong> 탭에서 회신 견적서를 업로드 및
+                선정한 뒤 Agent를 재개하세요.
               </p>
             </div>
           </div>
@@ -532,10 +534,10 @@ export function HumanPauseCard({
               <div>
                 <div className="flex flex-wrap items-center gap-2">
                   <h4 className="text-xs font-bold text-emerald-950">
-                    담당자 확인 요청이 이미 해결되었습니다 ({liveClarification.status})
+                    담당자 확인 요청이 이미 처리되었습니다
                   </h4>
-                  <span className="rounded bg-emerald-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-800">
-                    {clarType}
+                  <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
+                    {CLARIFICATION_TYPE_LABELS[clarType] ?? "담당자 확인 요청"}
                   </span>
                 </div>
                 <p className="mt-1 text-xs text-emerald-900">
@@ -633,7 +635,7 @@ export function HumanPauseCard({
       resumePrompt: string,
     ) {
       if (!caseId) {
-        setCardError("대상 거래 건(case_id)을 찾을 수 없습니다.");
+        setCardError("대상 거래 건을 찾을 수 없습니다.");
         return;
       }
       setSubmitting(true);
@@ -704,10 +706,10 @@ export function HumanPauseCard({
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <span className="rounded-full border border-amber-300 bg-amber-100 px-2.5 py-0.5 text-[11px] font-bold text-amber-950">
-                  Human Pause · 담당자 확인 필요
+                  담당자 확인 필요
                 </span>
-                <span className="rounded bg-white/90 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-900">
-                  {CLARIFICATION_TYPE_LABELS[clarType] ?? clarType}
+                <span className="rounded bg-white/90 px-2 py-0.5 text-[10px] font-semibold text-amber-900">
+                  {CLARIFICATION_TYPE_LABELS[clarType] ?? "담당자 확인 요청"}
                 </span>
               </div>
               <p className="mt-2 text-xs font-semibold leading-relaxed text-amber-950">
@@ -715,7 +717,7 @@ export function HumanPauseCard({
               </p>
               {targetItem && (
                 <p className="mt-1 text-[11px] text-amber-800">
-                  대상 품목 (Line #{targetItem.line_no}):{" "}
+                  대상 품목 (#{targetItem.line_no}):{" "}
                   <span className="font-mono font-semibold">
                     {targetItem.raw_part_number || "-"}
                   </span>{" "}
@@ -746,7 +748,7 @@ export function HumanPauseCard({
             <div className="space-y-3">
               <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800">
                 <Package className="h-3.5 w-3.5 text-amber-700" />
-                유사 품목 후보 선택 (pg_trgm 유사도 기준)
+                유사 품목 후보 선택 (품목 번호·명칭 유사도 기준)
               </div>
 
               {productCandidates.length === 0 ? (
@@ -1136,8 +1138,7 @@ export function HumanPauseCard({
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-white px-3 py-2.5 text-xs text-amber-900">
                     <span>
                       비-FOB(CIF 등) 조건은 거래 건 상세 화면에서 부대비용
-                      금액을 입력하고 확정(`surcharge_confirmed`)해야 견적서
-                      초안을 생성할 수 있습니다.
+                      금액을 입력하고 확정해야 견적서 초안을 생성할 수 있습니다.
                     </span>
                     <Link
                       href={`/cases/${caseId}`}
@@ -1221,11 +1222,12 @@ export function HumanPauseCard({
           <PauseCircle className="mt-0.5 h-5 w-5 shrink-0 text-amber-700" />
           <div>
             <h4 className="text-xs font-bold text-amber-950">
-              Agent 실행 일시정지 ({run.stop_reason || "PAUSED"})
+              Agent 실행 일시정지 (
+              {formatAgentStopReason(run.stop_reason) ?? "일시정지"})
             </h4>
             <p className="mt-0.5 text-xs text-amber-900">
-              담당자 조치 후 아래 버튼으로 최신 DB 상태에서 Agent를 재개할 수
-              있습니다.
+              담당자 조치 후 아래 버튼으로 최신 업무 상태를 기준으로 Agent를
+              재개할 수 있습니다.
             </p>
           </div>
         </div>

@@ -1,20 +1,25 @@
 import { ApiError } from "@/lib/api";
-import type {
-  AgentRunStatus,
-  CaseDocumentSummary,
-  CaseItemDetail,
-  CommercialInvoiceItem,
-  CommercialInvoiceResponse,
-  EmailDraftType,
-  FulfillmentSource,
-  PoStatus,
-  PurchaseOrderResponse,
-  QuotationItemResponse,
-  QuotationResponse,
-  QuotationStatus,
-  SrfqItem,
-  SupplierQuoteDetail,
-  SupplierRfqStatus,
+import {
+  CASE_STATUS_META,
+  type AgentRunStatus,
+  type AgentRunSummary,
+  type AgentStopReason,
+  type AgentToolCallSummary,
+  type CaseDocumentSummary,
+  type CaseItemDetail,
+  type CaseStatus,
+  type CommercialInvoiceItem,
+  type CommercialInvoiceResponse,
+  type EmailDraftType,
+  type FulfillmentSource,
+  type PoStatus,
+  type PurchaseOrderResponse,
+  type QuotationItemResponse,
+  type QuotationResponse,
+  type QuotationStatus,
+  type SrfqItem,
+  type SupplierQuoteDetail,
+  type SupplierRfqStatus,
 } from "@/lib/types";
 
 /**
@@ -277,15 +282,59 @@ export const AGENT_RUN_STATUS_META: Record<
     className: "border-sky-200 bg-sky-50 text-sky-800",
   },
   PAUSED: {
-    label: "일시정지 (PAUSED)",
+    label: "일시정지",
     className: "border-amber-200 bg-amber-50 text-amber-800",
   },
   COMPLETED: {
-    label: "완료 (COMPLETED)",
+    label: "완료",
     className: "border-emerald-200 bg-emerald-50 text-emerald-800",
   },
   FAILED: {
-    label: "실패 (FAILED)",
+    label: "실패",
     className: "border-rose-200 bg-rose-50 text-rose-800",
   },
 };
+
+export const AGENT_STOP_REASON_LABEL: Record<AgentStopReason, string> = {
+  NEEDS_CLARIFICATION: "담당자 확인 대기",
+  WAITING_SUPPLIER_QUOTES: "공급업체 회신 대기",
+  QUOTATION_CREATED: "견적 초안 생성",
+  MAX_STEPS_REACHED: "최대 단계 도달",
+  COMPLETED: "완료",
+  ERROR: "오류",
+};
+
+export function formatAgentStopReason(
+  reason: AgentStopReason | string | null | undefined,
+): string | null {
+  if (!reason) return null;
+  return AGENT_STOP_REASON_LABEL[reason as AgentStopReason] ?? "처리 중단";
+}
+
+export function formatCaseStatusLabel(
+  status: CaseStatus | string | null | undefined,
+): string {
+  if (!status) return "-";
+  const meta = CASE_STATUS_META[status as CaseStatus];
+  return meta ? meta.labelKo : status;
+}
+
+export interface BlockedToolCallInfo {
+  blockedCount: number;
+  hasSecurityWarning: boolean;
+}
+
+export function getBlockedToolCallInfo(
+  run: Pick<
+    AgentRunSummary,
+    "tool_calls" | "summary_message" | "assistant_summary"
+  >,
+  overrideToolCalls?: AgentToolCallSummary[],
+): BlockedToolCallInfo {
+  const calls = overrideToolCalls ?? run.tool_calls ?? [];
+  const blockedCount = calls.filter((tc) => tc.status === "BLOCKED").length;
+  const combinedSummary = `${run.assistant_summary ?? ""} ${run.summary_message ?? ""}`;
+  const hasSecurityWarning =
+    blockedCount > 0 || combinedSummary.includes("[보안 경고]");
+  return { blockedCount, hasSecurityWarning };
+}

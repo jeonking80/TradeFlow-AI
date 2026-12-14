@@ -38,8 +38,11 @@ import {
 } from "@/components/agent/ToolCallTimeline";
 import {
   AGENT_RUN_STATUS_META,
+  formatAgentStopReason,
   formatApiError,
+  formatCaseStatusLabel,
   formatDateTime,
+  getBlockedToolCallInfo,
 } from "@/components/cases/helpers";
 import { ApiError, apiFetch } from "@/lib/api";
 import type {
@@ -95,9 +98,9 @@ const QUICK_DEMO_PROMPTS: DemoPromptChip[] = [
 
 const RUN_STATUS_FILTERS: Array<{ value: RunStatusFilter; label: string }> = [
   { value: "ALL", label: "전체" },
-  { value: "PAUSED", label: "PAUSED" },
-  { value: "COMPLETED", label: "COMPLETED" },
-  { value: "FAILED", label: "FAILED" },
+  { value: "PAUSED", label: "일시정지" },
+  { value: "COMPLETED", label: "완료" },
+  { value: "FAILED", label: "실패" },
 ];
 
 function getRunId(run: AgentRunResponse): number {
@@ -111,9 +114,9 @@ function formatAgentError(err: unknown, fallback: string): string {
       err.code === "GEMINI_API_KEY_NOT_CONFIGURED" ||
       err.code === "LLM_NOT_CONFIGURED"
     ) {
-      return `Gemini API 키가 설정되지 않아 AI Agent를 실행할 수 없습니다 (503 ${err.code}). 백엔드 환경변수 GEMINI_API_KEY를 확인한 뒤 다시 시도해 주세요.`;
+      return "AI 모델 API 키가 설정되지 않아 AI Agent를 실행할 수 없습니다. 시스템 환경 설정을 확인한 뒤 다시 시도해 주세요.";
     }
-    return `${err.code}: ${err.message}`;
+    return err.message || fallback;
   }
   return formatApiError(err, fallback);
 }
@@ -342,6 +345,12 @@ function AgentConsoleContent() {
     ? AGENT_RUN_STATUS_META[activeRun.run_status as AgentRunStatus] ??
       AGENT_RUN_STATUS_META.COMPLETED
     : null;
+  const activeStopReasonLabel = activeRun
+    ? formatAgentStopReason(activeRun.stop_reason)
+    : null;
+  const activeBlockedInfo = activeRun
+    ? getBlockedToolCallInfo(activeRun)
+    : { blockedCount: 0, hasSecurityWarning: false };
   const activeCaseBefore =
     activeRun?.case_status_before ?? activeRun?.start_case_status ?? null;
   const activeCaseAfter =
@@ -364,12 +373,12 @@ function AgentConsoleContent() {
                 Agent 실행 이력
               </h2>
               <p className="text-[11px] text-slate-500">
-                DB 스냅샷 기반 Pause / Resume 체인
+                단계별 일시정지 및 재개 실행 체인
               </p>
             </div>
             <div className="flex items-center gap-1.5">
               <span className="rounded-full bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-600">
-                {runsTotal} runs
+                {runsTotal}건
               </span>
               <button
                 type="button"
@@ -395,10 +404,11 @@ function AgentConsoleContent() {
                 onChange={(e) => setFilterCaseId(e.target.value)}
                 className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-800 focus:border-sky-500 focus:bg-white focus:outline-none"
               >
-                <option value="">전체 거래 건 (All Cases)</option>
+                <option value="">전체 거래 건</option>
                 {cases.map((c) => (
                   <option key={c.id} value={String(c.id)}>
-                    {c.case_no} · {c.customer_name || "미지정"} ({c.status})
+                    {c.case_no} · {c.customer_name || "미지정"} (
+                    {formatCaseStatusLabel(c.status)})
                   </option>
                 ))}
               </select>
@@ -412,7 +422,7 @@ function AgentConsoleContent() {
                     key={f.value}
                     type="button"
                     onClick={() => setFilterStatus(f.value)}
-                    className={`rounded-md border px-2 py-1 font-mono text-[10px] font-semibold transition ${
+                    className={`rounded-md border px-2.5 py-1 text-[11px] font-semibold transition ${
                       active
                         ? "border-[#0f172a] bg-[#0f172a] text-white"
                         : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
@@ -457,6 +467,11 @@ function AgentConsoleContent() {
                 const statusMeta =
                   AGENT_RUN_STATUS_META[item.run_status] ??
                   AGENT_RUN_STATUS_META.COMPLETED;
+                const stopReasonLabel = formatAgentStopReason(item.stop_reason);
+                const blockedInfo = getBlockedToolCallInfo(
+                  item,
+                  selected && activeRun ? activeRun.tool_calls : item.tool_calls,
+                );
                 const caseInfo =
                   item.case_id !== null
                     ? casesById.get(item.case_id) ?? null
@@ -475,25 +490,33 @@ function AgentConsoleContent() {
                   >
                     <div className="flex flex-wrap items-center justify-between gap-1.5">
                       <span className="font-mono text-xs font-bold text-slate-900">
-                        Run #{itemId}
+                        실행 #{itemId}
                       </span>
                       <span
                         className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold ${statusMeta.className}`}
                       >
-                        {item.run_status}
+                        {statusMeta.label}
                       </span>
                     </div>
 
                     <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                      {item.stop_reason && (
-                        <span className="rounded border border-slate-200 bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-700">
-                          {item.stop_reason}
+                      {stopReasonLabel && (
+                        <span className="rounded border border-slate-200 bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-700">
+                          사유: {stopReasonLabel}
                         </span>
                       )}
                       {item.resumed_from_run_id !== null && (
-                        <span className="inline-flex items-center gap-0.5 rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-indigo-700">
+                        <span className="inline-flex items-center gap-0.5 rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700">
                           <GitBranch className="h-2.5 w-2.5" />
-                          resumed from #{item.resumed_from_run_id}
+                          실행 #{item.resumed_from_run_id}에서 재개
+                        </span>
+                      )}
+                      {blockedInfo.hasSecurityWarning && (
+                        <span className="inline-flex items-center gap-1 rounded border border-rose-300 bg-rose-50 px-1.5 py-0.5 text-[10px] font-semibold text-rose-800">
+                          <ShieldAlert className="h-2.5 w-2.5 text-rose-600" />
+                          {blockedInfo.blockedCount > 0
+                            ? `차단된 도구 호출 ${blockedInfo.blockedCount}건`
+                            : "보안 차단 발생"}
                         </span>
                       )}
                     </div>
@@ -503,11 +526,11 @@ function AgentConsoleContent() {
                         {caseInfo
                           ? caseInfo.case_no
                           : item.case_id !== null
-                            ? `Case #${item.case_id}`
+                            ? `거래 건 #${item.case_id}`
                             : "일반 질의"}
                       </span>
-                      <span className="shrink-0 font-mono text-[10px]">
-                        {item.step_count} steps
+                      <span className="shrink-0 text-[10px]">
+                        {item.step_count}단계
                       </span>
                     </div>
                     <div className="mt-1 text-[10px] text-slate-400">
@@ -528,7 +551,7 @@ function AgentConsoleContent() {
             >
               <span className="flex items-center gap-1.5 text-xs font-semibold text-slate-800">
                 <Wrench className="h-3.5 w-3.5 text-sky-600" />
-                허용 도구 Allowlist (12종)
+                허용 도구 목록 (12종)
               </span>
               {allowlistOpen ? (
                 <ChevronUp className="h-3.5 w-3.5 text-slate-500" />
@@ -594,7 +617,8 @@ function AgentConsoleContent() {
                   <option value="">거래 건 미지정 (자동 탐색 / 일반 질의)</option>
                   {cases.map((c) => (
                     <option key={c.id} value={String(c.id)}>
-                      {c.case_no} · {c.customer_name || "미지정"} ({c.status})
+                      {c.case_no} · {c.customer_name || "미지정"} (
+                      {formatCaseStatusLabel(c.status)})
                     </option>
                   ))}
                 </select>
@@ -674,8 +698,8 @@ function AgentConsoleContent() {
                 </h3>
                 <p className="mt-1.5 max-w-md text-xs leading-relaxed text-slate-500">
                   대상 거래 건을 선택하고 &apos;실행&apos;을 클릭하면 12개 허용
-                  도구(Allowlist)의 단계별 호출 타임라인, 입출력 JSON 및 Human
-                  Pause 확인 카드가 실시간으로 표시됩니다.
+                  도구의 단계별 호출 타임라인, 입출력 데이터 및 담당자 확인
+                  카드가 실시간으로 표시됩니다.
                 </p>
               </div>
             ) : (
@@ -686,7 +710,7 @@ function AgentConsoleContent() {
                     <div className="space-y-1.5">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-mono text-sm font-bold text-slate-900">
-                          Run #{activeRunId}
+                          실행 #{activeRunId}
                         </span>
                         {activeRunStatusMeta && (
                           <span
@@ -695,9 +719,9 @@ function AgentConsoleContent() {
                             {activeRunStatusMeta.label}
                           </span>
                         )}
-                        {activeRun.stop_reason && (
-                          <span className="rounded-md border border-slate-200 bg-white px-2 py-0.5 font-mono text-[10px] font-semibold text-slate-700">
-                            stop_reason: {activeRun.stop_reason}
+                        {activeStopReasonLabel && (
+                          <span className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-700">
+                            사유: {activeStopReasonLabel}
                           </span>
                         )}
                         {activeRun.resumed_from_run_id !== null && (
@@ -708,21 +732,29 @@ function AgentConsoleContent() {
                                 activeRun.resumed_from_run_id as number,
                               )
                             }
-                            className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-mono text-[10px] font-semibold text-indigo-700 transition hover:bg-indigo-100"
-                            title="이전 실행(Parent Run) 보기"
+                            className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700 transition hover:bg-indigo-100"
+                            title="이전 실행 상세 보기"
                           >
                             <GitBranch className="h-3 w-3" />
-                            resumed from #{activeRun.resumed_from_run_id}
+                            실행 #{activeRun.resumed_from_run_id}에서 재개
                           </button>
+                        )}
+                        {activeBlockedInfo.hasSecurityWarning && (
+                          <span className="inline-flex items-center gap-1 rounded-full border border-rose-300 bg-rose-50 px-2.5 py-0.5 text-[11px] font-semibold text-rose-800">
+                            <ShieldAlert className="h-3 w-3 text-rose-600" />
+                            {activeBlockedInfo.blockedCount > 0
+                              ? `차단된 도구 호출 ${activeBlockedInfo.blockedCount}건`
+                              : "보안 차단 발생"}
+                          </span>
                         )}
                       </div>
 
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-600">
                         {activeCaseBefore && activeCaseAfter && (
-                          <span className="inline-flex items-center gap-1 rounded bg-white px-2 py-0.5 font-mono font-semibold text-slate-800 shadow-2xs">
-                            {activeCaseBefore}
+                          <span className="inline-flex items-center gap-1 rounded bg-white px-2 py-0.5 font-semibold text-slate-800 shadow-2xs">
+                            {formatCaseStatusLabel(activeCaseBefore)}
                             <ArrowRight className="h-3 w-3 text-slate-400" />
-                            {activeCaseAfter}
+                            {formatCaseStatusLabel(activeCaseAfter)}
                           </span>
                         )}
                         {activeRun.llm_model && (
@@ -731,14 +763,14 @@ function AgentConsoleContent() {
                             {activeRun.llm_model}
                           </span>
                         )}
-                        <span className="inline-flex items-center gap-1 font-mono">
+                        <span className="inline-flex items-center gap-1">
                           <Layers className="h-3 w-3 text-slate-400" />
-                          Steps: {activeRun.step_count}
+                          실행 단계: {activeRun.step_count}단계
                         </span>
                         {activeRun.total_tokens !== null &&
                           activeRun.total_tokens !== undefined && (
                             <span className="font-mono text-slate-500">
-                              Tokens: {activeRun.total_tokens.toLocaleString()}
+                              토큰: {activeRun.total_tokens.toLocaleString()}
                             </span>
                           )}
                         <span className="inline-flex items-center gap-1 text-slate-500">
@@ -756,7 +788,7 @@ function AgentConsoleContent() {
                         >
                           {activeCaseObj
                             ? `${activeCaseObj.case_no} 상세`
-                            : `Case #${activeRun.case_id} 상세`}
+                            : `거래 건 #${activeRun.case_id} 상세`}
                           <ExternalLink className="h-3.5 w-3.5" />
                         </Link>
                       )}
@@ -773,7 +805,7 @@ function AgentConsoleContent() {
                           ) : (
                             <Play className="h-3.5 w-3.5" />
                           )}
-                          Agent 재개 (Resume)
+                          Agent 재개
                         </button>
                       )}
                     </div>
@@ -782,7 +814,7 @@ function AgentConsoleContent() {
                   {activeRun.user_prompt && (
                     <div className="mt-3 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-600">
                       <span className="mr-1.5 font-semibold text-slate-800">
-                        요청 프롬프트:
+                        요청 내용:
                       </span>
                       {activeRun.user_prompt}
                     </div>
@@ -807,6 +839,36 @@ function AgentConsoleContent() {
                     </div>
                   )}
                 </div>
+
+                {/* Security Guardrail Blocked Tool Call Warning Banner */}
+                {activeBlockedInfo.hasSecurityWarning && (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-3 rounded-xl border border-amber-300 bg-amber-50/90 px-4 py-3 text-xs text-amber-950 shadow-2xs"
+                  >
+                    <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-rose-600" />
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="font-bold text-rose-900">
+                          보안 가드레일 경고 · 허용되지 않은 도구 호출이 자동
+                          차단되었습니다
+                        </p>
+                        <span className="inline-flex items-center rounded-full border border-rose-300 bg-rose-100 px-2 py-0.5 text-[10px] font-bold text-rose-800">
+                          {activeBlockedInfo.blockedCount > 0
+                            ? `차단된 도구 호출 ${activeBlockedInfo.blockedCount}건`
+                            : "보안 차단 발생"}
+                        </span>
+                      </div>
+                      <p className="leading-relaxed text-amber-900">
+                        허용 도구 목록에 포함되지 않거나 담당자 전용 승인
+                        범위(견적 승인, 수주 확정, 발주서·송장 생성 등)에
+                        해당하는 호출 시도가 보안 가드레일에 의해 즉시
+                        차단되었습니다. 아래 도구 호출 타임라인에서 상세 차단
+                        이력을 확인하실 수 있습니다.
+                      </p>
+                    </div>
+                  </div>
+                )}
 
                 {/* Human Pause / Resume Card */}
                 {activeRun.run_status === "PAUSED" && (

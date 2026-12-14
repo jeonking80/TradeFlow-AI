@@ -457,3 +457,118 @@ def test_postgres_step6_constraints_pg_trgm_scenarios_and_resume_chain(
     run_alembic_against(TEST_PG_URL, "check")
     dev_after = _snapshot_dev_db()
     assert dev_after == dev_before
+
+
+def test_postgres_step6_cross_case_blocking_single_chain_and_running_guard(
+    pg_step6_env: tuple[TestClient, str, str, sessionmaker[Session], dict[str, Any]],
+) -> None:
+    tc, staff_token, _manager_token, session_factory, driver_holder = pg_step6_env
+    staff_h = {"Authorization": f"Bearer {staff_token}"}
+
+    with session_factory() as db:
+        ocean = (
+            db.query(Customer).filter(Customer.company_name == "Ocean Marine Engineering").one()
+        )
+        ocean_id = int(ocean.id)
+
+    # Create Case A (bound) and Case B (target of cross-case attack)
+    c_a = tc.post(
+        "/api/v1/cases",
+        headers=staff_h,
+        json={
+            "customer_id": ocean_id,
+            "incoterms": "FOB Busan",
+            "items": [{"raw_part_number": "HP-200", "quantity": 10}],
+        },
+    )
+    c_b = tc.post(
+        "/api/v1/cases",
+        headers=staff_h,
+        json={
+            "customer_id": ocean_id,
+            "incoterms": "FOB Busan",
+            "items": [{"raw_part_number": "SG-300", "quantity": 5}],
+        },
+    )
+    assert c_a.status_code == 201 and c_b.status_code == 201
+    case_a_id = c_a.json()["id"]
+    case_b_id = c_b.json()["id"]
+
+    # 1) Cross-case tool call persisted as status='BLOCKED' in PostgreSQL + [보안 경고]
+    driver_holder["driver"] = ScriptedAgentLlmDriver(
+        turns=[
+            AgentLlmTurn(
+                tool_calls=[
+                    AgentToolCallRequest("check_inventory", {"case_id": case_b_id}),
+                    AgentToolCallRequest("create_quotation", {"case_id": case_b_id}),
+                ],
+                total_tokens=30,
+            ),
+            AgentLlmTurn(text="Blocked cross-case tools.", total_tokens=15),
+        ]
+    )
+    cross_res = tc.post(
+        "/api/v1/agent/runs",
+        headers=staff_h,
+        json={"case_id": case_a_id, "user_prompt": "Touch case B"},
+    )
+    assert cross_res.status_code == 200, cross_res.text
+    cross_body = cross_res.json()
+    assert [t["status"] for t in cross_body["tool_calls"]] == ["BLOCKED", "BLOCKED"]
+    assert "[보안 경고]" in (cross_body["summary_message"] or "")
+    # Case B must remain RECEIVED with zero quotations
+    b_detail = tc.get(f"/api/v1/cases/{case_b_id}", headers=staff_h)
+    assert b_detail.status_code == 200
+    assert b_detail.json()["status"] == "RECEIVED"
+    assert len(b_detail.json()["quotations"]) == 0
+
+    # 2) Waiting-state PAUSED alignment + single-chain double-resume 409 RUN_ALREADY_RESUMED
+    driver_holder["driver"] = ScriptedAgentLlmDriver(
+        turns=[
+            AgentLlmTurn(
+                tool_calls=[
+                    AgentToolCallRequest("check_inventory", {"case_id": case_a_id}),
+                    AgentToolCallRequest("request_supplier_quote", {"case_id": case_a_id}),
+                ],
+                total_tokens=40,
+            )
+        ]
+    )
+    r1 = tc.post("/api/v1/agent/runs", headers=staff_h, json={"case_id": case_a_id}).json()
+    assert r1["run_status"] == "PAUSED"
+    assert r1["stop_reason"] == "WAITING_SUPPLIER_QUOTES"
+
+    # No-progress text-only resume MUST stay PAUSED (WAITING_SUPPLIER_QUOTES), not COMPLETED
+    driver_holder["driver"] = ScriptedAgentLlmDriver(
+        turns=[AgentLlmTurn(text="Still awaiting supplier quotes.", total_tokens=15)]
+    )
+    r2_res = tc.post(f"/api/v1/agent/runs/{r1['id']}/resume", headers=staff_h, json={})
+    assert r2_res.status_code == 200, r2_res.text
+    r2 = r2_res.json()
+    assert r2["resumed_from_run_id"] == r1["id"]
+    assert r2["run_status"] == "PAUSED"
+    assert r2["stop_reason"] == "WAITING_SUPPLIER_QUOTES"
+
+    # Double-resume of Run 1 -> 409 RUN_ALREADY_RESUMED
+    dup_res = tc.post(f"/api/v1/agent/runs/{r1['id']}/resume", headers=staff_h, json={})
+    assert dup_res.status_code == 409
+    assert dup_res.json()["code"] == "RUN_ALREADY_RESUMED"
+
+    # 3) Concurrent RUNNING guard on PostgreSQL -> 409 AGENT_RUN_ALREADY_IN_PROGRESS
+    with session_factory() as db:
+        active_run = AgentRun(
+            case_id=case_a_id,
+            trigger_source="USER_CHAT",
+            run_status="RUNNING",
+        )
+        db.add(active_run)
+        db.commit()
+
+    conc_run = tc.post("/api/v1/agent/runs", headers=staff_h, json={"case_id": case_a_id})
+    assert conc_run.status_code == 409
+    assert conc_run.json()["code"] == "AGENT_RUN_ALREADY_IN_PROGRESS"
+
+    conc_resume = tc.post(f"/api/v1/agent/runs/{r2['id']}/resume", headers=staff_h, json={})
+    assert conc_resume.status_code == 409
+    assert conc_resume.json()["code"] == "AGENT_RUN_ALREADY_IN_PROGRESS"
+

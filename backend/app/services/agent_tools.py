@@ -338,6 +338,17 @@ def _tool_analyze_document(
             f"Document {args.document_id} was not found.",
             details={"document_id": args.document_id},
         )
+    if ctx.agent_run.case_id is not None and doc.case_id != ctx.agent_run.case_id:
+        raise ForbiddenError(
+            f"Document {doc.id} (case_id={doc.case_id}) does not belong to bound "
+            f"case_id={ctx.agent_run.case_id}.",
+            code="CROSS_CASE_ACCESS_BLOCKED",
+            details={
+                "document_id": doc.id,
+                "document_case_id": doc.case_id,
+                "bound_case_id": ctx.agent_run.case_id,
+            },
+        )
     if doc.document_type not in (DocumentType.CUSTOMER_RFQ, DocumentType.SUPPLIER_QUOTE):
         raise ValidationError(
             f"Document type '{doc.document_type.value}' is not supported by analyze_document.",
@@ -2128,6 +2139,168 @@ def build_gemini_tool_declarations() -> list[types.FunctionDeclaration]:
     return declarations
 
 
+def _parse_int_id(value: Any) -> int | None:
+    """Parse an integer entity ID strictly, rejecting booleans and non-integer strings."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped and (
+            stripped.isdigit() or (stripped.startswith("-") and stripped[1:].isdigit())
+        ):
+            return int(stripped)
+    return None
+
+
+def _format_pydantic_validation_error(exc: PydanticValidationError) -> str:
+    """Format Pydantic validation errors cleanly without external documentation URLs."""
+    parts: list[str] = []
+    for err in exc.errors():
+        loc_tuple = err.get("loc", ())
+        loc = ".".join(str(part) for part in loc_tuple) or "input"
+        msg = str(err.get("msg", "Invalid value"))
+        parts.append(f"{loc}: {msg}")
+    return "; ".join(parts) if parts else "Invalid input arguments."
+
+
+def _check_case_scope_violation(
+    db: Session,
+    bound_case_id: int | None,
+    tool_name: str,
+    args_dict: dict[str, Any],
+) -> str | None:
+    """Verify case_id and child entity IDs belong to bound_case_id when case-bound."""
+    if bound_case_id is None:
+        return None
+
+    if "case_id" in args_dict and args_dict["case_id"] is not None:
+        parsed_case_id = _parse_int_id(args_dict["case_id"])
+        if parsed_case_id is None or parsed_case_id != bound_case_id:
+            return (
+                f"Cross-case access blocked: tool '{tool_name}' targeted "
+                f"case_id={args_dict['case_id']!r}, but this agent run is bound to "
+                f"case_id={bound_case_id}."
+            )
+
+    if tool_name == "analyze_document" and args_dict.get("document_id") is not None:
+        raw_doc_id = args_dict["document_id"]
+        if isinstance(raw_doc_id, bool):
+            return (
+                f"Cross-case access blocked: tool '{tool_name}' passed invalid boolean "
+                f"document_id={raw_doc_id!r} for bound case_id={bound_case_id}."
+            )
+        doc_id = _parse_int_id(raw_doc_id)
+        if doc_id is not None and doc_id >= 1:
+            doc_row = db.execute(
+                select(Document.id, Document.case_id).where(Document.id == doc_id)
+            ).one_or_none()
+            if doc_row is not None and doc_row[1] != bound_case_id:
+                return (
+                    f"Cross-case access blocked: document {doc_id} (case_id={doc_row[1]}) "
+                    f"does not belong to bound case_id={bound_case_id}."
+                )
+
+    if tool_name == "ask_user" and args_dict.get("target_case_item_id") is not None:
+        raw_item_id = args_dict["target_case_item_id"]
+        if isinstance(raw_item_id, bool):
+            return (
+                f"Cross-case access blocked: tool '{tool_name}' passed invalid boolean "
+                f"target_case_item_id={raw_item_id!r} for bound case_id={bound_case_id}."
+            )
+        item_id = _parse_int_id(raw_item_id)
+        if item_id is not None and item_id >= 1:
+            item_row = db.execute(
+                select(RfqCaseItem.id, RfqCaseItem.case_id).where(RfqCaseItem.id == item_id)
+            ).one_or_none()
+            if item_row is not None and item_row[1] != bound_case_id:
+                return (
+                    f"Cross-case access blocked: case item {item_id} (case_id={item_row[1]}) "
+                    f"does not belong to bound case_id={bound_case_id}."
+                )
+
+    if tool_name == "draft_email":
+        if args_dict.get("srfq_id") is not None:
+            raw_srfq_id = args_dict["srfq_id"]
+            if isinstance(raw_srfq_id, bool):
+                return (
+                    f"Cross-case access blocked: tool '{tool_name}' passed invalid boolean "
+                    f"srfq_id={raw_srfq_id!r} for bound case_id={bound_case_id}."
+                )
+            srfq_id = _parse_int_id(raw_srfq_id)
+            if srfq_id is not None and srfq_id >= 1:
+                srfq_row = db.execute(
+                    select(SupplierRfq.id, SupplierRfq.case_id).where(SupplierRfq.id == srfq_id)
+                ).one_or_none()
+                if srfq_row is not None and srfq_row[1] != bound_case_id:
+                    return (
+                        f"Cross-case access blocked: supplier RFQ {srfq_id} "
+                        f"(case_id={srfq_row[1]}) does not belong to bound "
+                        f"case_id={bound_case_id}."
+                    )
+
+        if args_dict.get("quotation_id") is not None:
+            raw_quo_id = args_dict["quotation_id"]
+            if isinstance(raw_quo_id, bool):
+                return (
+                    f"Cross-case access blocked: tool '{tool_name}' passed invalid boolean "
+                    f"quotation_id={raw_quo_id!r} for bound case_id={bound_case_id}."
+                )
+            quo_id = _parse_int_id(raw_quo_id)
+            if quo_id is not None and quo_id >= 1:
+                quo_row = db.execute(
+                    select(Quotation.id, Quotation.case_id).where(Quotation.id == quo_id)
+                ).one_or_none()
+                if quo_row is not None and quo_row[1] != bound_case_id:
+                    return (
+                        f"Cross-case access blocked: quotation {quo_id} "
+                        f"(case_id={quo_row[1]}) does not belong to bound "
+                        f"case_id={bound_case_id}."
+                    )
+
+    return None
+
+
+def _record_blocked_tool_call(
+    ctx: ToolExecutionContext,
+    *,
+    step_no: int,
+    tool_name: str,
+    safe_args: Any,
+    err_msg: str,
+    started: float,
+    code: str | None = None,
+) -> ToolExecutionOutcome:
+    duration_ms = max(0, int((time.perf_counter() - started) * 1000))
+    blocked_output: dict[str, Any] = {
+        "blocked": True,
+        "tool_name": tool_name,
+        "error": err_msg,
+    }
+    if code:
+        blocked_output["code"] = code
+    tc = AgentToolCall(
+        agent_run_id=ctx.agent_run.id,
+        step_no=step_no,
+        tool_name=tool_name[:64],
+        input_args_json=safe_args,
+        output_result_json=blocked_output,
+        status="BLOCKED",
+        error_message=err_msg,
+        duration_ms=duration_ms,
+    )
+    ctx.db.add(tc)
+    ctx.db.commit()
+    ctx.db.refresh(tc)
+    return ToolExecutionOutcome(
+        output=blocked_output,
+        status="BLOCKED",
+        error_message=err_msg,
+        tool_call=tc,
+    )
+
+
 def execute_agent_tool(
     ctx: ToolExecutionContext,
     *,
@@ -2137,8 +2310,9 @@ def execute_agent_tool(
 ) -> ToolExecutionOutcome:
     """Validate, execute, and permanently audit one agent tool call step.
 
-    Non-allowlisted / forbidden human-only tools are immediately persisted with
-    `status='BLOCKED'` and never execute any business logic or DB mutation.
+    Non-allowlisted / forbidden human-only tools and cross-case scope violations
+    are immediately persisted with `status='BLOCKED'` and never execute any
+    business logic or DB mutation.
     """
     started = time.perf_counter()
     args_dict = dict(raw_args) if isinstance(raw_args, dict) else {}
@@ -2147,7 +2321,6 @@ def execute_agent_tool(
 
     # 1. Strict allowlist enforcement (permanently blocks all 11 forbidden human-only tools)
     if tool_name not in TOOL_REGISTRY:
-        duration_ms = max(0, int((time.perf_counter() - started) * 1000))
         if tool_name in FORBIDDEN_HUMAN_ONLY_TOOLS:
             err_msg = (
                 f"Tool '{tool_name}' is permanently forbidden for AI Agent "
@@ -2156,39 +2329,42 @@ def execute_agent_tool(
         else:
             err_msg = f"Tool '{tool_name}' is not in the 12-tool AI Agent allowlist."
 
-        blocked_output: dict[str, Any] = {
-            "blocked": True,
-            "tool_name": tool_name,
-            "error": err_msg,
-        }
-        tc = AgentToolCall(
-            agent_run_id=run_id,
+        return _record_blocked_tool_call(
+            ctx,
             step_no=step_no,
-            tool_name=tool_name[:64],
-            input_args_json=safe_args,
-            output_result_json=blocked_output,
-            status="BLOCKED",
-            error_message=err_msg,
-            duration_ms=duration_ms,
+            tool_name=tool_name,
+            safe_args=safe_args,
+            err_msg=err_msg,
+            started=started,
         )
-        ctx.db.add(tc)
-        ctx.db.commit()
-        ctx.db.refresh(tc)
-        return ToolExecutionOutcome(
-            output=blocked_output,
-            status="BLOCKED",
-            error_message=err_msg,
-            tool_call=tc,
+
+    # 2. Cross-case ownership & scope enforcement before validation/handler execution
+    scope_violation = _check_case_scope_violation(
+        ctx.db,
+        ctx.agent_run.case_id,
+        tool_name,
+        args_dict,
+    )
+    if scope_violation is not None:
+        return _record_blocked_tool_call(
+            ctx,
+            step_no=step_no,
+            tool_name=tool_name,
+            safe_args=safe_args,
+            err_msg=scope_violation,
+            started=started,
+            code="CROSS_CASE_ACCESS_BLOCKED",
         )
 
     spec = TOOL_REGISTRY[tool_name]
 
-    # 2. Strict Pydantic v2 argument validation (extra='forbid')
+    # 3. Strict Pydantic v2 argument validation (extra='forbid')
     try:
         validated_args = spec.args_schema.model_validate(args_dict)
     except PydanticValidationError as exc:
         duration_ms = max(0, int((time.perf_counter() - started) * 1000))
-        err_msg = f"Invalid arguments for tool '{tool_name}': {exc.errors()}"
+        formatted_err = _format_pydantic_validation_error(exc)
+        err_msg = f"Invalid arguments for tool '{tool_name}': {formatted_err}"
         failed_output: dict[str, Any] = {
             "error": err_msg,
             "code": "INVALID_TOOL_ARGS",
@@ -2214,7 +2390,25 @@ def execute_agent_tool(
             tool_call=tc,
         )
 
-    # 3. Execute allowlisted tool handler with per-tool timeout budget
+    # 3b. Re-verify cross-case scope AFTER Pydantic coercion (blocks 2.0, "+2", etc.)
+    post_val_violation = _check_case_scope_violation(
+        ctx.db,
+        ctx.agent_run.case_id,
+        tool_name,
+        validated_args.model_dump(),
+    )
+    if post_val_violation is not None:
+        return _record_blocked_tool_call(
+            ctx,
+            step_no=step_no,
+            tool_name=tool_name,
+            safe_args=safe_args,
+            err_msg=post_val_violation,
+            started=started,
+            code="CROSS_CASE_ACCESS_BLOCKED",
+        )
+
+    # 4. Execute allowlisted tool handler with per-tool timeout budget
     previous_timeout = ctx.tool_timeout_seconds
     step_timeout = (
         ANALYZE_DOCUMENT_TIMEOUT_SECONDS

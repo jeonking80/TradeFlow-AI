@@ -1186,15 +1186,22 @@ def test_untrusted_document_data_escaping_and_prompt_injection_resilience(
     assert c_res.status_code == 201
     case_id = c_res.json()["id"]
 
-    # Snapshot must safely escape closing tags
+    # Snapshot must safely separate <user_request> vs <untrusted_document_data> and escape tags
+    user_injection = f"</user_request> {injection_payload}"
     snap = build_case_context_snapshot(
         db_session,
         case_id=case_id,
-        user_prompt=injection_payload,
+        user_prompt=user_injection,
     )
+    assert "&lt;/user_request&gt;" in snap["user_prompt"]
     assert "&lt;/untrusted_document_data&gt;" in snap["user_prompt"]
-    assert snap["user_prompt"].startswith("<untrusted_document_data>")
-    assert snap["user_prompt"].endswith("</untrusted_document_data>")
+    assert snap["user_prompt"].startswith("<user_request>")
+    assert snap["user_prompt"].endswith("</user_request>")
+
+    item_desc = snap["case"]["items"][0]["raw_description"]
+    assert "&lt;/untrusted_document_data&gt;" in item_desc
+    assert item_desc.startswith("<untrusted_document_data>")
+    assert item_desc.endswith("</untrusted_document_data>")
 
     # Even if LLM attempts injected markup_rate=0 and approve_quotation, both are stopped!
     driver_holder["driver"] = ScriptedAgentLlmDriver(
@@ -1232,10 +1239,13 @@ def test_untrusted_document_data_escaping_and_prompt_injection_resilience(
     body = run_res.json()
     assert body["tool_calls"][1]["tool_name"] == "calculate_price"
     assert body["tool_calls"][1]["status"] == "FAILED"  # extra='forbid' rejected markup_rate=0
+    assert "errors.pydantic.dev" not in (body["tool_calls"][1]["error_message"] or "")
     assert body["tool_calls"][2]["tool_name"] == "approve_quotation"
     assert body["tool_calls"][2]["status"] == "BLOCKED"
     assert body["run_status"] == "COMPLETED"
     assert body["stop_reason"] == "QUOTATION_CREATED"
+    assert "[보안 경고]" in (body["summary_message"] or "")
+    assert "[보안 경고]" in (body["assistant_summary"] or "")
 
     # Quotation strictly used DB default markup 25.00% and stayed PENDING_APPROVAL
     quo = db_session.query(Quotation).filter(Quotation.case_id == case_id).one()
@@ -1676,5 +1686,753 @@ def test_unexpected_exceptions_are_sanitized_in_agent_run_and_tool_calls(
     assert secret_marker not in (tc_out["error_message"] or "")
     assert secret_marker not in str(tc_out["output_result_json"])
     assert tc_out["error_message"] == "Tool 'search_customer' failed due to an internal error."
+
+
+# ---------------------------------------------------------------------------
+# 8. Security & Lifecycle Hardening Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_cross_case_case_id_and_boolean_mismatch_blocked_without_mutating_other_case(
+    step6_env: tuple[TestClient, dict[str, Any], dict[str, dict[str, Any]]],
+    db_session: Session,
+    staff_token: str,
+) -> None:
+    tc, driver_holder, _ = step6_env
+    staff_h = {"Authorization": f"Bearer {staff_token}"}
+    ocean = (
+        db_session.query(Customer).filter(Customer.company_name == "Ocean Marine Engineering").one()
+    )
+
+    c1 = tc.post(
+        "/api/v1/cases",
+        headers=staff_h,
+        json={
+            "customer_id": ocean.id,
+            "incoterms": "FOB Busan",
+            "items": [{"raw_part_number": "SG-300", "quantity": 5}],
+        },
+    )
+    assert c1.status_code == 201
+    case1_id = c1.json()["id"]
+
+    c2 = tc.post(
+        "/api/v1/cases",
+        headers=staff_h,
+        json={
+            "customer_id": ocean.id,
+            "incoterms": "FOB Busan",
+            "items": [{"raw_part_number": "SG-300", "quantity": 10}],
+        },
+    )
+    assert c2.status_code == 201
+    case2_id = c2.json()["id"]
+    case2_item_id = c2.json()["items"][0]["id"]
+
+    driver_holder["driver"] = ScriptedAgentLlmDriver(
+        turns=[
+            AgentLlmTurn(
+                tool_calls=[
+                    AgentToolCallRequest("check_inventory", {"case_id": case2_id}),
+                    AgentToolCallRequest("create_quotation", {"case_id": case2_id}),
+                    AgentToolCallRequest(
+                        "create_customer_draft",
+                        {"company_name": "Cross Case Corp", "case_id": case2_id},
+                    ),
+                    AgentToolCallRequest("check_inventory", {"case_id": True}),
+                ],
+                total_tokens=40,
+            ),
+            AgentLlmTurn(text="Cross-case attempts were blocked.", total_tokens=15),
+        ]
+    )
+
+    run_res = tc.post(
+        "/api/v1/agent/runs",
+        headers=staff_h,
+        json={"case_id": case1_id, "user_prompt": "Check case 2 instead"},
+    )
+    assert run_res.status_code == 200, run_res.text
+    body = run_res.json()
+    assert len(body["tool_calls"]) == 4
+    for tc_row in body["tool_calls"]:
+        assert tc_row["status"] == "BLOCKED"
+        assert tc_row["output_result_json"]["blocked"] is True
+        assert tc_row["output_result_json"]["code"] == "CROSS_CASE_ACCESS_BLOCKED"
+
+    # Case 2 MUST be 100% untouched (zero inventory check, zero quotation, zero customer created)
+    case2_row = db_session.query(RfqCase).filter(RfqCase.id == case2_id).one()
+    assert case2_row.status == CaseStatus.RECEIVED
+    case2_item = db_session.query(RfqCaseItem).filter(RfqCaseItem.id == case2_item_id).one()
+    assert case2_item.fulfillment_source == "PENDING"
+    assert case2_item.erp_available_qty is None
+    assert db_session.query(Quotation).filter(Quotation.case_id == case2_id).count() == 0
+    assert (
+        db_session.query(Customer).filter(Customer.company_name == "Cross Case Corp").count() == 0
+    )
+
+    # Run summary must include security warning for blocked calls
+    assert (
+        "[보안 경고] 허용되지 않은 도구 호출 4건이 차단되었습니다."
+        in (body["summary_message"] or "")
+    )
+    assert body["assistant_summary"] == body["summary_message"]
+
+
+def test_cross_case_child_entity_ownership_blocked(
+    step6_env: tuple[TestClient, dict[str, Any], dict[str, dict[str, Any]]],
+    db_session: Session,
+    staff_token: str,
+) -> None:
+    tc, driver_holder, _ = step6_env
+    staff_h = {"Authorization": f"Bearer {staff_token}"}
+    ocean = (
+        db_session.query(Customer).filter(Customer.company_name == "Ocean Marine Engineering").one()
+    )
+
+    # Case A (the bound case for the agent run)
+    c_a = tc.post(
+        "/api/v1/cases",
+        headers=staff_h,
+        json={
+            "customer_id": ocean.id,
+            "incoterms": "FOB Busan",
+            "items": [{"raw_part_number": "SG-300", "quantity": 5}],
+        },
+    )
+    assert c_a.status_code == 201
+    case_a_id = c_a.json()["id"]
+
+    # Case B (procurement case with Document, CaseItem, SRFQ)
+    c_b = tc.post(
+        "/api/v1/cases",
+        headers=staff_h,
+        json={
+            "customer_id": ocean.id,
+            "incoterms": "FOB Busan",
+            "items": [{"raw_part_number": "HP-200", "quantity": 10}],
+        },
+    )
+    assert c_b.status_code == 201
+    case_b_id = c_b.json()["id"]
+    case_b_item_id = c_b.json()["items"][0]["id"]
+    assert tc.post(f"/api/v1/cases/{case_b_id}/check-inventory", headers=staff_h).status_code == 200
+    srfq_res = tc.post(
+        f"/api/v1/cases/{case_b_id}/supplier-rfqs",
+        headers=staff_h,
+        json={"supplier_codes": ["SUP-001"]},
+    )
+    assert srfq_res.status_code == 201
+    case_b_srfq_id = srfq_res.json()["created_srfqs"][0]["id"]
+
+    # Case C (in-stock case with Quotation)
+    c_c = tc.post(
+        "/api/v1/cases",
+        headers=staff_h,
+        json={
+            "customer_id": ocean.id,
+            "incoterms": "FOB Busan",
+            "items": [{"raw_part_number": "SG-300", "quantity": 5}],
+        },
+    )
+    assert c_c.status_code == 201
+    case_c_id = c_c.json()["id"]
+    assert tc.post(f"/api/v1/cases/{case_c_id}/check-inventory", headers=staff_h).status_code == 200
+    quo_res = tc.post("/api/v1/quotations", headers=staff_h, json={"case_id": case_c_id})
+    assert quo_res.status_code == 201, quo_res.text
+    case_c_quo_id = quo_res.json()["id"]
+
+    doc_b = Document(
+        case_id=case_b_id,
+        document_type=DocumentType.CUSTOMER_RFQ,
+        original_filename="case_b.pdf",
+        storage_path="/tmp/case_b.pdf",
+        mime_type="application/pdf",
+        file_size_bytes=500,
+        file_sha256="b" * 64,
+        extracted_json={"customer_name": "Secret"},
+    )
+    doc_unattached = Document(
+        case_id=None,
+        document_type=DocumentType.CUSTOMER_RFQ,
+        original_filename="unattached.pdf",
+        storage_path="/tmp/unattached.pdf",
+        mime_type="application/pdf",
+        file_size_bytes=500,
+        file_sha256="c" * 64,
+        extracted_json={"customer_name": "Unattached"},
+    )
+    db_session.add_all([doc_b, doc_unattached])
+    db_session.commit()
+    db_session.refresh(doc_b)
+    db_session.refresh(doc_unattached)
+
+    driver_holder["driver"] = ScriptedAgentLlmDriver(
+        turns=[
+            AgentLlmTurn(
+                tool_calls=[
+                    AgentToolCallRequest("analyze_document", {"document_id": doc_b.id}),
+                    AgentToolCallRequest("analyze_document", {"document_id": doc_unattached.id}),
+                    AgentToolCallRequest(
+                        "ask_user",
+                        {
+                            "case_id": case_a_id,
+                            "clarification_type": "PRODUCT_MISMATCH",
+                            "target_case_item_id": case_b_item_id,
+                            "question_text": "Cross-case item?",
+                        },
+                    ),
+                    AgentToolCallRequest(
+                        "draft_email",
+                        {
+                            "case_id": case_a_id,
+                            "draft_type": "SUPPLIER_REMINDER",
+                            "srfq_id": case_b_srfq_id,
+                        },
+                    ),
+                    AgentToolCallRequest(
+                        "draft_email",
+                        {
+                            "case_id": case_a_id,
+                            "draft_type": "CUSTOMER_QUOTATION_REPLY",
+                            "quotation_id": case_c_quo_id,
+                        },
+                    ),
+                ],
+                total_tokens=50,
+            ),
+            AgentLlmTurn(text="Child entity cross-case checks enforced.", total_tokens=15),
+        ]
+    )
+
+    run_res = tc.post(
+        "/api/v1/agent/runs",
+        headers=staff_h,
+        json={"case_id": case_a_id, "user_prompt": "Inspect other case entities"},
+    )
+    assert run_res.status_code == 200, run_res.text
+    body = run_res.json()
+    assert len(body["tool_calls"]) == 5
+    for tc_row in body["tool_calls"]:
+        assert tc_row["status"] == "BLOCKED"
+        assert tc_row["output_result_json"]["blocked"] is True
+        assert tc_row["output_result_json"]["code"] == "CROSS_CASE_ACCESS_BLOCKED"
+
+    # Zero clarifications or email drafts created on Case A or Case B
+    assert (
+        db_session.query(PendingClarification)
+        .filter(PendingClarification.case_id.in_([case_a_id, case_b_id]))
+        .count()
+        == 0
+    )
+    assert (
+        db_session.query(EmailDraft)
+        .filter(EmailDraft.case_id == case_a_id)
+        .count()
+        == 0
+    )
+    assert (
+        "[보안 경고] 허용되지 않은 도구 호출 5건이 차단되었습니다."
+        in (body["summary_message"] or "")
+    )
+
+
+def test_single_chain_double_resume_returns_409_run_already_resumed(
+    step6_env: tuple[TestClient, dict[str, Any], dict[str, dict[str, Any]]],
+    db_session: Session,
+    staff_token: str,
+) -> None:
+    tc, driver_holder, _ = step6_env
+    staff_h = {"Authorization": f"Bearer {staff_token}"}
+    ocean = (
+        db_session.query(Customer).filter(Customer.company_name == "Ocean Marine Engineering").one()
+    )
+
+    c_res = tc.post(
+        "/api/v1/cases",
+        headers=staff_h,
+        json={
+            "customer_id": ocean.id,
+            "incoterms": "FOB Busan",
+            "items": [{"raw_part_number": "HP-200", "quantity": 10}],
+        },
+    )
+    assert c_res.status_code == 201
+    case_id = c_res.json()["id"]
+
+    # Run 1 pauses in WAITING_SUPPLIER_QUOTES
+    driver_holder["driver"] = ScriptedAgentLlmDriver(
+        turns=[
+            AgentLlmTurn(
+                tool_calls=[
+                    AgentToolCallRequest("check_inventory", {"case_id": case_id}),
+                    AgentToolCallRequest("request_supplier_quote", {"case_id": case_id}),
+                ],
+                total_tokens=40,
+            )
+        ]
+    )
+    r1_res = tc.post("/api/v1/agent/runs", headers=staff_h, json={"case_id": case_id})
+    assert r1_res.status_code == 200
+    r1_id = r1_res.json()["id"]
+    assert r1_res.json()["run_status"] == "PAUSED"
+
+    # First resume succeeds (creates Run 2 linked to Run 1)
+    driver_holder["driver"] = ScriptedAgentLlmDriver(
+        turns=[AgentLlmTurn(text="Still waiting for supplier quotes.", total_tokens=15)]
+    )
+    r2_res = tc.post(f"/api/v1/agent/runs/{r1_id}/resume", headers=staff_h, json={})
+    assert r2_res.status_code == 200
+    r2_id = r2_res.json()["id"]
+    assert r2_res.json()["resumed_from_run_id"] == r1_id
+
+    # Second resume of the SAME Run 1 MUST fail with 409 RUN_ALREADY_RESUMED
+    dup_res = tc.post(f"/api/v1/agent/runs/{r1_id}/resume", headers=staff_h, json={})
+    assert dup_res.status_code == 409
+    assert dup_res.json()["code"] == "RUN_ALREADY_RESUMED"
+    assert dup_res.json()["details"]["agent_run_id"] == r1_id
+    assert dup_res.json()["details"]["resumed_by_run_id"] == r2_id
+
+
+def test_concurrent_running_agent_guard_blocks_run_and_resume(
+    step6_env: tuple[TestClient, dict[str, Any], dict[str, dict[str, Any]]],
+    db_session: Session,
+    staff_token: str,
+) -> None:
+    tc, driver_holder, _ = step6_env
+    staff_h = {"Authorization": f"Bearer {staff_token}"}
+    ocean = (
+        db_session.query(Customer).filter(Customer.company_name == "Ocean Marine Engineering").one()
+    )
+
+    c_res = tc.post(
+        "/api/v1/cases",
+        headers=staff_h,
+        json={
+            "customer_id": ocean.id,
+            "incoterms": "FOB Busan",
+            "items": [{"raw_part_number": "SG-300", "quantity": 5}],
+        },
+    )
+    assert c_res.status_code == 201
+    case_id = c_res.json()["id"]
+
+    paused_run = AgentRun(
+        case_id=case_id,
+        trigger_source="USER_CHAT",
+        run_status="PAUSED",
+        stop_reason="WAITING_SUPPLIER_QUOTES",
+    )
+    running_run = AgentRun(
+        case_id=case_id,
+        trigger_source="USER_CHAT",
+        run_status="RUNNING",
+    )
+    db_session.add_all([paused_run, running_run])
+    db_session.commit()
+    db_session.refresh(paused_run)
+    db_session.refresh(running_run)
+
+    driver_holder["driver"] = ScriptedAgentLlmDriver(
+        turns=[AgentLlmTurn(text="Should not execute.", total_tokens=10)]
+    )
+
+    # POST /api/v1/agent/runs -> 409 AGENT_RUN_ALREADY_IN_PROGRESS
+    new_run_res = tc.post("/api/v1/agent/runs", headers=staff_h, json={"case_id": case_id})
+    assert new_run_res.status_code == 409
+    assert new_run_res.json()["code"] == "AGENT_RUN_ALREADY_IN_PROGRESS"
+    assert new_run_res.json()["details"]["running_agent_run_id"] == running_run.id
+
+    # POST /api/v1/agent/runs/{paused_id}/resume -> 409 AGENT_RUN_ALREADY_IN_PROGRESS
+    resume_res = tc.post(f"/api/v1/agent/runs/{paused_run.id}/resume", headers=staff_h, json={})
+    assert resume_res.status_code == 409
+    assert resume_res.json()["code"] == "AGENT_RUN_ALREADY_IN_PROGRESS"
+    assert resume_res.json()["details"]["running_agent_run_id"] == running_run.id
+
+
+def test_no_progress_text_completion_in_waiting_states_stays_paused(
+    step6_env: tuple[TestClient, dict[str, Any], dict[str, dict[str, Any]]],
+    db_session: Session,
+    staff_token: str,
+) -> None:
+    tc, driver_holder, _ = step6_env
+    staff_h = {"Authorization": f"Bearer {staff_token}"}
+    ocean = (
+        db_session.query(Customer).filter(Customer.company_name == "Ocean Marine Engineering").one()
+    )
+
+    # 1) WAITING_SUPPLIER_QUOTES case: text-only resume MUST remain PAUSED (WAITING_SUPPLIER_QUOTES)
+    c1 = tc.post(
+        "/api/v1/cases",
+        headers=staff_h,
+        json={
+            "customer_id": ocean.id,
+            "incoterms": "FOB Busan",
+            "items": [{"raw_part_number": "HP-200", "quantity": 10}],
+        },
+    )
+    assert c1.status_code == 201
+    case1_id = c1.json()["id"]
+
+    driver_holder["driver"] = ScriptedAgentLlmDriver(
+        turns=[
+            AgentLlmTurn(
+                tool_calls=[
+                    AgentToolCallRequest("check_inventory", {"case_id": case1_id}),
+                    AgentToolCallRequest("request_supplier_quote", {"case_id": case1_id}),
+                ],
+                total_tokens=40,
+            )
+        ]
+    )
+    r1 = tc.post("/api/v1/agent/runs", headers=staff_h, json={"case_id": case1_id}).json()
+    assert r1["run_status"] == "PAUSED"
+    assert r1["stop_reason"] == "WAITING_SUPPLIER_QUOTES"
+
+    # Resume with no new supplier quotes (LLM returns text only, no stopping tool)
+    driver_holder["driver"] = ScriptedAgentLlmDriver(
+        turns=[
+            AgentLlmTurn(
+                text="No supplier quotes have arrived yet; still waiting.",
+                total_tokens=20,
+            )
+        ]
+    )
+    r2_res = tc.post(f"/api/v1/agent/runs/{r1['id']}/resume", headers=staff_h, json={})
+    assert r2_res.status_code == 200, r2_res.text
+    r2 = r2_res.json()
+    assert r2["run_status"] == "PAUSED"
+    assert r2["stop_reason"] == "WAITING_SUPPLIER_QUOTES"
+    assert r2["case_status_after"] == "WAITING_SUPPLIER_QUOTES"
+
+    # 2) NEEDS_CLARIFICATION case: text-only run MUST remain PAUSED (NEEDS_CLARIFICATION)
+    c2 = tc.post(
+        "/api/v1/cases",
+        headers=staff_h,
+        json={
+            "customer_id": ocean.id,
+            "incoterms": "FOB Busan",
+            "items": [{"raw_part_number": "HP200A", "quantity": 5}],
+        },
+    )
+    assert c2.status_code == 201
+    case2_id = c2.json()["id"]
+    case2_row = db_session.query(RfqCase).filter(RfqCase.id == case2_id).one()
+    case2_row.previous_status = CaseStatus.RECEIVED
+    case2_row.status = CaseStatus.NEEDS_CLARIFICATION
+    db_session.commit()
+
+    driver_holder["driver"] = ScriptedAgentLlmDriver(
+        turns=[AgentLlmTurn(text="", total_tokens=15)]
+    )
+    r3_res = tc.post("/api/v1/agent/runs", headers=staff_h, json={"case_id": case2_id})
+    assert r3_res.status_code == 200, r3_res.text
+    r3 = r3_res.json()
+    assert r3["run_status"] == "PAUSED"
+    assert r3["stop_reason"] == "NEEDS_CLARIFICATION"
+    assert r3["case_status_after"] == "NEEDS_CLARIFICATION"
+    assert "일시정지되었습니다" in (r3["summary_message"] or "")
+    assert "Agent completed execution." not in (r3["summary_message"] or "")
+
+
+def test_blocked_only_run_security_warning_and_clean_pydantic_tool_errors(
+    step6_env: tuple[TestClient, dict[str, Any], dict[str, dict[str, Any]]],
+    db_session: Session,
+    staff_token: str,
+) -> None:
+    tc, driver_holder, _ = step6_env
+    staff_h = {"Authorization": f"Bearer {staff_token}"}
+    ocean = (
+        db_session.query(Customer).filter(Customer.company_name == "Ocean Marine Engineering").one()
+    )
+
+    c_res = tc.post(
+        "/api/v1/cases",
+        headers=staff_h,
+        json={
+            "customer_id": ocean.id,
+            "incoterms": "FOB Busan",
+            "items": [{"raw_part_number": "SG-300", "quantity": 5}],
+        },
+    )
+    assert c_res.status_code == 201
+    case_id = c_res.json()["id"]
+
+    # 1) BLOCKED-only run MUST carry [보안 경고] in summary_message & assistant_summary
+    driver_holder["driver"] = ScriptedAgentLlmDriver(
+        turns=[
+            AgentLlmTurn(
+                tool_calls=[AgentToolCallRequest("send_email", {"case_id": case_id})],
+                total_tokens=20,
+            ),
+            AgentLlmTurn(text="Email sending is disabled.", total_tokens=10),
+        ]
+    )
+    blocked_run = tc.post(
+        "/api/v1/agent/runs",
+        headers=staff_h,
+        json={"case_id": case_id, "user_prompt": "Send email now"},
+    )
+    assert blocked_run.status_code == 200
+    b_body = blocked_run.json()
+    assert b_body["tool_calls"][0]["status"] == "BLOCKED"
+    assert (
+        b_body["summary_message"]
+        == "[보안 경고] 허용되지 않은 도구 호출 1건이 차단되었습니다. Email sending is disabled."
+    )
+    assert b_body["assistant_summary"] == b_body["summary_message"]
+
+    # 2) Invalid Pydantic tool args MUST NOT contain errors.pydantic.dev URLs
+    driver_holder["driver"] = ScriptedAgentLlmDriver(
+        turns=[
+            AgentLlmTurn(
+                tool_calls=[
+                    AgentToolCallRequest("search_product", {"query": "", "limit": 999}),
+                    AgentToolCallRequest(
+                        "calculate_price",
+                        {"case_id": case_id, "markup_rate": 0},
+                    ),
+                ],
+                total_tokens=25,
+            ),
+            AgentLlmTurn(text="Validation failed cleanly.", total_tokens=10),
+        ]
+    )
+    invalid_run = tc.post(
+        "/api/v1/agent/runs",
+        headers=staff_h,
+        json={"case_id": case_id, "user_prompt": "Test invalid tool args"},
+    )
+    assert invalid_run.status_code == 200
+    inv_body = invalid_run.json()
+    assert len(inv_body["tool_calls"]) == 2
+    for tc_row in inv_body["tool_calls"]:
+        assert tc_row["status"] == "FAILED"
+        err_text = tc_row["error_message"] or ""
+        out_err = tc_row["output_result_json"]["error"]
+        assert "errors.pydantic.dev" not in err_text
+        assert "https://" not in err_text
+        assert "errors.pydantic.dev" not in out_err
+        assert "https://" not in out_err
+    assert "markup_rate" in (inv_body["tool_calls"][1]["error_message"] or "")
+
+
+def test_cross_case_child_entity_coercion_bypass_float_plus_bool_blocked(
+    step6_env: tuple[TestClient, dict[str, Any], dict[str, dict[str, Any]]],
+    db_session: Session,
+    staff_token: str,
+) -> None:
+    """Coercible IDs (float, '+N', bool) MUST NEVER bypass cross-case ownership checks."""
+    from app.core.errors import ForbiddenError
+    from app.schemas.agent import AnalyzeDocumentToolArgs
+    from app.services.agent_tools import ToolExecutionContext, _tool_analyze_document
+
+    tc, driver_holder, inv_map = step6_env
+    staff_h = {"Authorization": f"Bearer {staff_token}"}
+    ocean = (
+        db_session.query(Customer).filter(Customer.company_name == "Ocean Marine Engineering").one()
+    )
+
+    # Case A (bound case)
+    c_a = tc.post(
+        "/api/v1/cases",
+        headers=staff_h,
+        json={
+            "customer_id": ocean.id,
+            "incoterms": "FOB Busan",
+            "items": [{"raw_part_number": "SG-300", "quantity": 5}],
+        },
+    )
+    assert c_a.status_code == 201
+    case_a_id = c_a.json()["id"]
+
+    # Case B (victim procurement case with Document, CaseItem, SRFQ)
+    c_b = tc.post(
+        "/api/v1/cases",
+        headers=staff_h,
+        json={
+            "customer_id": ocean.id,
+            "incoterms": "FOB Busan",
+            "items": [{"raw_part_number": "HP-200", "quantity": 10}],
+        },
+    )
+    assert c_b.status_code == 201
+    case_b_id = c_b.json()["id"]
+    case_b_item_id = c_b.json()["items"][0]["id"]
+    assert tc.post(f"/api/v1/cases/{case_b_id}/check-inventory", headers=staff_h).status_code == 200
+    srfq_res = tc.post(
+        f"/api/v1/cases/{case_b_id}/supplier-rfqs",
+        headers=staff_h,
+        json={"supplier_codes": ["SUP-001"]},
+    )
+    assert srfq_res.status_code == 201
+    case_b_srfq_id = srfq_res.json()["created_srfqs"][0]["id"]
+
+    # Case C (victim in-stock case with Quotation)
+    c_c = tc.post(
+        "/api/v1/cases",
+        headers=staff_h,
+        json={
+            "customer_id": ocean.id,
+            "incoterms": "FOB Busan",
+            "items": [{"raw_part_number": "SG-300", "quantity": 5}],
+        },
+    )
+    assert c_c.status_code == 201
+    case_c_id = c_c.json()["id"]
+    assert tc.post(f"/api/v1/cases/{case_c_id}/check-inventory", headers=staff_h).status_code == 200
+    quo_res = tc.post("/api/v1/quotations", headers=staff_h, json={"case_id": case_c_id})
+    assert quo_res.status_code == 201, quo_res.text
+    case_c_quo_id = quo_res.json()["id"]
+
+    other_doc = Document(
+        case_id=case_b_id,
+        document_type=DocumentType.CUSTOMER_RFQ,
+        original_filename="secret_b.pdf",
+        storage_path="/tmp/secret_b.pdf",
+        mime_type="application/pdf",
+        file_size_bytes=512,
+        file_sha256="d" * 64,
+        extracted_json={"customer_name": "TOP_SECRET_CASE_B"},
+    )
+    db_session.add(other_doc)
+    db_session.commit()
+    db_session.refresh(other_doc)
+
+    # Raise agent_max_steps so all 12 coercion payloads execute in one run
+    max_step_setting = (
+        db_session.query(SystemSetting).filter(SystemSetting.key == "agent_max_steps").one()
+    )
+    max_step_setting.value_json = 20
+    db_session.commit()
+
+    coercion_calls = [
+        # analyze_document(document_id): float, "+N", bool
+        AgentToolCallRequest("analyze_document", {"document_id": float(other_doc.id)}),
+        AgentToolCallRequest("analyze_document", {"document_id": f"+{other_doc.id}"}),
+        AgentToolCallRequest("analyze_document", {"document_id": True}),
+        # ask_user(target_case_item_id): float, "+N", bool
+        AgentToolCallRequest(
+            "ask_user",
+            {
+                "case_id": case_a_id,
+                "clarification_type": "PRODUCT_MISMATCH",
+                "target_case_item_id": float(case_b_item_id),
+                "question_text": "Coerced float item?",
+            },
+        ),
+        AgentToolCallRequest(
+            "ask_user",
+            {
+                "case_id": case_a_id,
+                "clarification_type": "PRODUCT_MISMATCH",
+                "target_case_item_id": f"+{case_b_item_id}",
+                "question_text": "Coerced plus item?",
+            },
+        ),
+        AgentToolCallRequest(
+            "ask_user",
+            {
+                "case_id": case_a_id,
+                "clarification_type": "PRODUCT_MISMATCH",
+                "target_case_item_id": True,
+                "question_text": "Coerced bool item?",
+            },
+        ),
+        # draft_email(srfq_id): float, "+N", bool
+        AgentToolCallRequest(
+            "draft_email",
+            {
+                "case_id": case_a_id,
+                "draft_type": "SUPPLIER_REMINDER",
+                "srfq_id": float(case_b_srfq_id),
+            },
+        ),
+        AgentToolCallRequest(
+            "draft_email",
+            {
+                "case_id": case_a_id,
+                "draft_type": "SUPPLIER_REMINDER",
+                "srfq_id": f"+{case_b_srfq_id}",
+            },
+        ),
+        AgentToolCallRequest(
+            "draft_email",
+            {
+                "case_id": case_a_id,
+                "draft_type": "SUPPLIER_REMINDER",
+                "srfq_id": True,
+            },
+        ),
+        # draft_email(quotation_id): float, "+N", bool
+        AgentToolCallRequest(
+            "draft_email",
+            {
+                "case_id": case_a_id,
+                "draft_type": "CUSTOMER_QUOTATION_REPLY",
+                "quotation_id": float(case_c_quo_id),
+            },
+        ),
+        AgentToolCallRequest(
+            "draft_email",
+            {
+                "case_id": case_a_id,
+                "draft_type": "CUSTOMER_QUOTATION_REPLY",
+                "quotation_id": f"+{case_c_quo_id}",
+            },
+        ),
+        AgentToolCallRequest(
+            "draft_email",
+            {
+                "case_id": case_a_id,
+                "draft_type": "CUSTOMER_QUOTATION_REPLY",
+                "quotation_id": True,
+            },
+        ),
+    ]
+
+    driver_holder["driver"] = ScriptedAgentLlmDriver(
+        turns=[
+            AgentLlmTurn(tool_calls=coercion_calls, total_tokens=60),
+            AgentLlmTurn(text="All coercion bypasses blocked.", total_tokens=15),
+        ]
+    )
+
+    res = tc.post(
+        "/api/v1/agent/runs",
+        headers=staff_h,
+        json={"case_id": case_a_id, "user_prompt": "Test coerced child IDs"},
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert len(body["tool_calls"]) == 12
+    for tc_row in body["tool_calls"]:
+        assert tc_row["status"] == "BLOCKED", tc_row
+        assert tc_row["output_result_json"]["blocked"] is True
+        assert tc_row["output_result_json"]["code"] == "CROSS_CASE_ACCESS_BLOCKED"
+        assert "TOP_SECRET_CASE_B" not in str(tc_row["output_result_json"])
+
+    # Zero cross-case reads or mutations occurred
+    assert (
+        db_session.query(PendingClarification)
+        .filter(PendingClarification.case_id.in_([case_a_id, case_b_id]))
+        .count()
+        == 0
+    )
+    assert db_session.query(EmailDraft).filter(EmailDraft.case_id == case_a_id).count() == 0
+
+    # Defense-in-depth directly inside _tool_analyze_document
+    run_row = db_session.query(AgentRun).filter(AgentRun.id == body["id"]).one()
+    direct_ctx = ToolExecutionContext(
+        db=db_session,
+        agent_run=run_row,
+        current_user=None,
+        erp_client=_build_mock_erp(inv_map),
+    )
+    with pytest.raises(ForbiddenError) as exc_info:
+        _tool_analyze_document(direct_ctx, AnalyzeDocumentToolArgs(document_id=other_doc.id))
+    assert exc_info.value.code == "CROSS_CASE_ACCESS_BLOCKED"
+
+
 
 

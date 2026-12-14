@@ -13,6 +13,7 @@ import {
   GitBranch,
   Loader2,
   Play,
+  ShieldAlert,
   Terminal,
 } from "lucide-react";
 
@@ -21,8 +22,11 @@ import { apiFetch } from "@/lib/api";
 import type { AgentRunResponse, CaseDetailResponse } from "@/lib/types";
 import {
   AGENT_RUN_STATUS_META,
+  formatAgentStopReason,
   formatApiError,
+  formatCaseStatusLabel,
   formatDateTime,
+  getBlockedToolCallInfo,
 } from "./helpers";
 
 interface AgentLogsTabProps {
@@ -91,8 +95,8 @@ export function AgentLogsTab({ caseData }: AgentLogsTabProps) {
             AI Agent 실행 및 도구 호출 감사 로그 ({runs.length}건)
           </h3>
           <p className="mt-0.5 text-xs text-slate-500">
-            DB 상태 기반 Pause / Resume 실행 체인 및 허용 도구 12종 호출 입출력
-            JSON을 확인합니다.
+            거래 진행 중 실행된 AI 업무 처리 이력과 단계별 허용 도구 호출 내역을
+            확인합니다.
           </p>
         </div>
         <Link
@@ -100,7 +104,7 @@ export function AgentLogsTab({ caseData }: AgentLogsTabProps) {
           className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3.5 py-2 text-xs font-semibold text-sky-700 transition hover:bg-sky-100"
         >
           <Bot className="h-3.5 w-3.5" />
-          AI 업무처리 콘솔 (/agent) 열기
+          AI 업무처리 콘솔 열기
           <ArrowRight className="h-3.5 w-3.5" />
         </Link>
       </div>
@@ -114,8 +118,8 @@ export function AgentLogsTab({ caseData }: AgentLogsTabProps) {
             아직 이 거래 건에 대한 AI Agent 실행 이력이 없습니다
           </p>
           <p className="mt-1 text-xs text-slate-500">
-            AI 업무처리 콘솔(`/agent`)에서 이 거래 건({caseData.case_no})을
-            대상으로 Agent를 실행하면 단계별 도구 호출과 상태 전이가 이곳에
+            AI 업무처리 콘솔에서 이 거래 건({caseData.case_no})을 대상으로
+            업무 처리를 실행하면 단계별 도구 호출과 상태 변경 이력이 이곳에
             기록됩니다.
           </p>
           <Link
@@ -159,6 +163,18 @@ export function AgentLogsTab({ caseData }: AgentLogsTabProps) {
               run.summary_message ??
               null;
             const errorText = detail?.error_message ?? run.error_message ?? null;
+            const stopReasonLabel = formatAgentStopReason(
+              detail?.stop_reason ?? run.stop_reason,
+            );
+            const blockedInfo = getBlockedToolCallInfo(
+              {
+                tool_calls: toolCalls,
+                assistant_summary:
+                  detail?.assistant_summary ?? run.assistant_summary,
+                summary_message: detail?.summary_message ?? run.summary_message,
+              },
+              toolCalls,
+            );
             const isLoadingDetail = loadingRunId === runId;
             const detailError = detailErrorById[runId] ?? null;
 
@@ -171,22 +187,30 @@ export function AgentLogsTab({ caseData }: AgentLogsTabProps) {
                   <div className="space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-mono text-xs font-bold text-slate-900">
-                        Run #{runId}
+                        실행 #{runId}
                       </span>
                       <span
                         className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold ${statusMeta.className}`}
                       >
                         {statusMeta.label}
                       </span>
-                      {run.stop_reason && (
-                        <span className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[10px] font-medium text-slate-700">
-                          stop_reason: {run.stop_reason}
+                      {stopReasonLabel && (
+                        <span className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700">
+                          사유: {stopReasonLabel}
                         </span>
                       )}
                       {run.resumed_from_run_id !== null && (
-                        <span className="inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-mono text-[10px] font-medium text-indigo-700">
+                        <span className="inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700">
                           <GitBranch className="h-3 w-3" />
-                          resumed from #{run.resumed_from_run_id}
+                          실행 #{run.resumed_from_run_id}에서 재개
+                        </span>
+                      )}
+                      {blockedInfo.hasSecurityWarning && (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-rose-300 bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-800">
+                          <ShieldAlert className="h-3 w-3 text-rose-600" />
+                          {blockedInfo.blockedCount > 0
+                            ? `차단된 도구 호출 ${blockedInfo.blockedCount}건`
+                            : "보안 차단 발생"}
                         </span>
                       )}
                     </div>
@@ -200,11 +224,12 @@ export function AgentLogsTab({ caseData }: AgentLogsTabProps) {
                         <span>종료: {formatDateTime(run.finished_at)}</span>
                       )}
                       {statusBefore && statusAfter && (
-                        <span className="font-mono text-slate-600">
-                          {statusBefore} → {statusAfter}
+                        <span className="font-medium text-slate-600">
+                          {formatCaseStatusLabel(statusBefore)} →{" "}
+                          {formatCaseStatusLabel(statusAfter)}
                         </span>
                       )}
-                      <span>Steps: {stepCount}</span>
+                      <span>실행 단계: {stepCount}단계</span>
                     </div>
                   </div>
 
@@ -247,6 +272,19 @@ export function AgentLogsTab({ caseData }: AgentLogsTabProps) {
                     </button>
                   </div>
                 </div>
+
+                {blockedInfo.hasSecurityWarning && (
+                  <div
+                    role="alert"
+                    className="mt-2.5 flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50/90 px-3 py-2 text-xs text-amber-950"
+                  >
+                    <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
+                    <span className="leading-relaxed">
+                      허용되지 않은 도구 또는 담당자 승인 전용 작업 호출 시도가
+                      보안 가드레일에 의해 자동 차단되었습니다.
+                    </span>
+                  </div>
+                )}
 
                 {summaryText && (
                   <p className="mt-2.5 whitespace-pre-wrap rounded-lg border border-slate-100 bg-slate-50/80 px-3 py-2 text-xs leading-relaxed text-slate-700">
