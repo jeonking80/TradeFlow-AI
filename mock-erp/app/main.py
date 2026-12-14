@@ -7,7 +7,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app.db import init_db
-from app.routers import health
+from app.routers import health, inventory, products, purchase_prices, suppliers
 
 logger = logging.getLogger(__name__)
 
@@ -95,3 +95,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
 
 
 app.include_router(health.router, prefix="/erp/v1")
+app.include_router(products.router, prefix="/erp/v1")
+app.include_router(inventory.router, prefix="/erp/v1")
+app.include_router(suppliers.router, prefix="/erp/v1")
+app.include_router(purchase_prices.router, prefix="/erp/v1")

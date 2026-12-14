@@ -10,6 +10,17 @@ export type CaseStatus =
   | "INVOICED"
   | "CANCELLED";
 
+export type CustomerStatus = "DRAFT" | "ACTIVE" | "INACTIVE";
+
+export type ErpSyncType =
+  | "PRODUCTS_SYNC"
+  | "SUPPLIERS_SYNC"
+  | "INVENTORY_CHECK"
+  | "PO_REGISTER"
+  | "PRICE_HISTORY_UPDATE";
+
+export type ErpSyncStatus = "SUCCESS" | "FAILED" | "RETRYING";
+
 export interface User {
   id: number;
   user_id?: number;
@@ -74,6 +85,278 @@ export interface UserListResponse {
   page_size?: number;
   total_pages?: number;
 }
+
+// ---------------------------------------------------------------------------
+// Master Data — Customers (SoT: TradeFlow AI DB)
+// ---------------------------------------------------------------------------
+
+export interface Customer {
+  id: number;
+  customer_id?: number;
+  company_name: string;
+  country?: string | null;
+  contact_name?: string | null;
+  contact_email?: string | null;
+  phone?: string | null;
+  default_incoterms: string;
+  default_payment_terms: string;
+  status: CustomerStatus;
+  is_new_customer?: boolean;
+  approved_by?: number | null;
+  approved_role?: UserRole | null;
+  approved_at?: string | null;
+  notes?: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface CustomerCaseSummary {
+  id: number;
+  case_no: string;
+  status: CaseStatus;
+  incoterms?: string;
+  created_at?: string;
+}
+
+export interface CustomerDetail extends Customer {
+  rfq_case_count?: number;
+  case_count?: number;
+  recent_cases?: CustomerCaseSummary[];
+}
+
+export interface CustomerListResponse {
+  items: Customer[];
+  total: number;
+  page?: number;
+  page_size?: number;
+  total_pages?: number;
+}
+
+export interface CreateCustomerRequest {
+  company_name: string;
+  country?: string | null;
+  contact_name?: string | null;
+  contact_email?: string | null;
+  phone?: string | null;
+  default_incoterms?: string;
+  default_payment_terms?: string;
+  status?: CustomerStatus;
+  notes?: string | null;
+}
+
+export interface UpdateCustomerRequest {
+  company_name?: string;
+  country?: string | null;
+  contact_name?: string | null;
+  contact_email?: string | null;
+  phone?: string | null;
+  default_incoterms?: string;
+  default_payment_terms?: string;
+  status?: CustomerStatus;
+  notes?: string | null;
+}
+
+export interface ApproveCustomerRequest {
+  default_payment_terms?: string;
+  notes?: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Master Data — Products, Trade Meta, Inventory & Suppliers
+// ---------------------------------------------------------------------------
+
+export interface RealtimeInventory {
+  product_id?: number;
+  part_number?: string;
+  on_hand_qty: number;
+  reserved_qty: number;
+  available_qty: number;
+  avg_purchase_price: string | null;
+  updated_at?: string | null;
+}
+
+export interface RegisteredSupplier {
+  id?: number;
+  supplier_id?: number;
+  erp_supplier_id?: number;
+  supplier_code?: string;
+  erp_supplier_code?: string;
+  supplier_name: string;
+  country?: string | null;
+  contact_email?: string | null;
+  lead_time_days?: number | null;
+  default_lead_time_days?: number | null;
+  last_purchase_price?: string | null;
+  last_quoted_price?: string | null;
+  is_preferred?: boolean | null;
+}
+
+export interface ProductItem {
+  id: number;
+  product_id?: number;
+  erp_product_id?: number;
+  part_number: string;
+  product_name?: string;
+  name?: string;
+  category?: string | null;
+  specification?: string | null;
+  spec?: string | null;
+  manufacturer?: string | null;
+  unit: string;
+  is_active?: boolean;
+  hs_code?: string | null;
+  origin_country?: string | null;
+  trade_meta_notes?: string | null;
+  notes?: string | null;
+  suppliers_count?: number;
+  registered_supplier_count?: number;
+  suppliers_json?: RegisteredSupplier[];
+  similarity_score?: number | null;
+  synced_at?: string | null;
+  erp_synced_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface ProductDetail extends ProductItem {
+  erp_available?: boolean;
+  realtime_inventory?: RealtimeInventory | null;
+  registered_suppliers?: RegisteredSupplier[];
+}
+
+export interface ProductListResponse {
+  items: ProductItem[];
+  total: number;
+  page?: number;
+  page_size?: number;
+  total_pages?: number;
+}
+
+export interface UpdateProductTradeMetaRequest {
+  hs_code: string;
+  origin_country: string;
+  notes?: string | null;
+}
+
+export interface ErpSupplierItem {
+  id: number;
+  supplier_code?: string;
+  erp_supplier_code?: string;
+  supplier_name: string;
+  country?: string | null;
+  contact_email?: string | null;
+  default_lead_time_days: number;
+  is_active: boolean;
+  lead_time_days?: number | null;
+  last_quoted_price?: string | null;
+  last_purchase_price?: string | null;
+  is_preferred?: boolean | null;
+  product_count?: number;
+}
+
+export interface ErpSupplierListResponse {
+  items: ErpSupplierItem[];
+  total: number;
+}
+
+export interface ErpPurchasePriceItem {
+  id: number;
+  product_id: number;
+  part_number: string;
+  supplier_id: number;
+  supplier_code?: string;
+  erp_supplier_code?: string;
+  supplier_name: string;
+  unit_price: string;
+  currency: string;
+  effective_date: string;
+  source_po_id?: number | null;
+  created_at?: string;
+}
+
+export interface ErpPurchasePriceListResponse {
+  items: ErpPurchasePriceItem[];
+  total: number;
+}
+
+// ---------------------------------------------------------------------------
+// System — ERP Health, Sync, Logs & Settings
+// ---------------------------------------------------------------------------
+
+export interface ErpHealthDetail {
+  status: string;
+  service?: string;
+  database?: string;
+  erp_base_url?: string;
+  latency_ms?: number | null;
+  checked_at?: string;
+  details?: Record<string, unknown>;
+  error?: string | null;
+  message?: string | null;
+}
+
+export interface ErpSyncMasterResponse {
+  status?: string;
+  products_synced?: number;
+  products_created?: number;
+  products_updated?: number;
+  synced_products?: number;
+  suppliers_checked?: number;
+  suppliers_synced?: number;
+  synced_suppliers?: number;
+  synced_count?: number;
+  created_count?: number;
+  updated_count?: number;
+  duration_ms?: number | null;
+  synced_at?: string;
+  sync_log_id?: number;
+  sync_log_ids?: number[];
+  message?: string;
+}
+
+export interface ErpSyncLogItem {
+  id: number;
+  sync_type: ErpSyncType;
+  direction: "PULL" | "PUSH";
+  entity_type?: string | null;
+  entity_id?: number | null;
+  idempotency_key?: string | null;
+  http_status?: number | null;
+  status: ErpSyncStatus;
+  retry_count: number;
+  attempt_count?: number;
+  error_message?: string | null;
+  duration_ms?: number | null;
+  triggered_by?: number | null;
+  created_at: string;
+}
+
+export interface ErpSyncLogListResponse {
+  items: ErpSyncLogItem[];
+  total: number;
+  page?: number;
+  page_size?: number;
+  total_pages?: number;
+}
+
+export interface SystemSettings {
+  default_markup_rate: string | number;
+  min_gross_margin_rate: string | number;
+  quotation_validity_days: number;
+  inspection_shipping_buffer_days: number;
+  supplier_quote_due_days: number;
+  ocr_confidence_threshold: string | number;
+  rag_similarity_threshold: string | number;
+  rag_top_k: number;
+  agent_max_steps: number;
+  new_customer_default_payment_terms: string;
+  supplier_comparison_policy: string;
+  gemini_model: string;
+  updated_at?: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Case Status Constants
+// ---------------------------------------------------------------------------
 
 export const CASE_STATUS_ORDER: CaseStatus[] = [
   "RECEIVED",

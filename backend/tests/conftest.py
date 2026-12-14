@@ -5,29 +5,51 @@ from collections.abc import Generator
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
+from sqlalchemy.schema import CreateTable
 
 from app.core.security import create_access_token
 from app.db import get_db
 from app.main import create_app
+from app.models.cases import RfqCase
 from app.models.enums import UserRole
-from app.models.master import User
-from app.models.operations import SystemSetting
+from app.models.master import Customer, ProductCache, ProductTradeMeta, User
+from app.models.operations import ErpSyncLog, SystemSetting
 from app.seed import seed_database
+
+
+@compiles(CreateTable, "sqlite")
+def _compile_create_table_sqlite(
+    element: CreateTable,
+    compiler: object,
+    **kw: object,
+) -> str:
+    """Strip PostgreSQL-only ::jsonb casts when compiling DDL for in-memory SQLite unit tests."""
+    ddl: str = compiler.visit_create_table(element, **kw)  # type: ignore[attr-defined]
+    return ddl.replace("::jsonb", "")
 
 
 @pytest.fixture()
 def db_session() -> Generator[Session, None, None]:
-    """Provide a clean in-memory SQLite session with seeded demo users and settings."""
+    """Provide a clean in-memory SQLite session with seeded demo master data."""
     engine = create_engine(
         "sqlite+pysqlite:///:memory:",
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
         future=True,
     )
-    User.__table__.create(bind=engine)
-    SystemSetting.__table__.create(bind=engine)
+    for model_cls in (
+        User,
+        Customer,
+        ProductCache,
+        ProductTradeMeta,
+        RfqCase,
+        ErpSyncLog,
+        SystemSetting,
+    ):
+        model_cls.__table__.create(bind=engine)
 
     TestingSessionLocal = sessionmaker(
         bind=engine,

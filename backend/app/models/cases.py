@@ -189,7 +189,7 @@ class RfqCaseItem(Base):
             "confirmed_unit_cost IS NULL OR confirmed_unit_cost >= 0",
             name="rfq_case_items_confirmed_cost_non_negative",
         ),
-        UniqueConstraint("case_id", "line_no", name="uq_rfq_case_items_case_line"),
+        UniqueConstraint("case_id", "line_no", name="rfq_case_items_case_id_line_no_key"),
         Index("idx_rfq_case_items_case_id", "case_id"),
         Index("idx_rfq_case_items_product_cache_id", "product_cache_id"),
     )

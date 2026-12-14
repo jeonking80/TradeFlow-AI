@@ -63,6 +63,16 @@ class InvalidStateTransitionError(ConflictError):
     default_code = "INVALID_STATE_TRANSITION"
 
 
+class ErpUnavailableError(AppError):
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    default_code = "ERP_UNAVAILABLE"
+
+
+class ErpRequestError(AppError):
+    status_code = status.HTTP_502_BAD_GATEWAY
+    default_code = "ERP_REQUEST_FAILED"
+
+
 def get_request_id(request: Request) -> str:
     """Retrieve or generate a correlation request ID for the current request."""
     req_id = getattr(request.state, "request_id", None)

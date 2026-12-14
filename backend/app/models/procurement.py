@@ -206,7 +206,7 @@ class SupplierQuoteItem(Base):
         UniqueConstraint(
             "supplier_quote_id",
             "case_item_id",
-            name="uq_supplier_quote_items_quote_case_item",
+            name="supplier_quote_items_supplier_quote_id_case_item_id_key",
         ),
         Index("idx_supplier_quote_items_quote_id", "supplier_quote_id"),
     )

@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.core.security import create_access_token
 from app.models.enums import UserRole
-from app.models.master import User
+from app.models.master import Customer, ProductCache, ProductTradeMeta, User
 from app.models.operations import SystemSetting
 from app.seed import CANONICAL_SYSTEM_SETTINGS, seed_database
 
@@ -15,11 +15,23 @@ from app.seed import CANONICAL_SYSTEM_SETTINGS, seed_database
 def test_seed_is_idempotent(db_session: Session) -> None:
     assert db_session.query(User).count() == 2
     assert db_session.query(SystemSetting).count() == 12
+    assert db_session.query(Customer).count() == 2
+    assert db_session.query(ProductCache).count() == 5
+    assert db_session.query(ProductTradeMeta).count() == 5
 
     second_run = seed_database(db_session)
-    assert second_run == {"users_created": 0, "settings_created": 0}
+    assert second_run == {
+        "users_created": 0,
+        "settings_created": 0,
+        "customers_created": 0,
+        "products_created": 0,
+        "trade_meta_created": 0,
+    }
     assert db_session.query(User).count() == 2
     assert db_session.query(SystemSetting).count() == len(CANONICAL_SYSTEM_SETTINGS)
+    assert db_session.query(Customer).count() == 2
+    assert db_session.query(ProductCache).count() == 5
+    assert db_session.query(ProductTradeMeta).count() == 5
 
 
 def test_login_success_staff_and_manager(client: TestClient) -> None:

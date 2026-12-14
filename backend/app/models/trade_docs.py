@@ -52,7 +52,7 @@ class Quotation(Base):
             "grand_total = total_sell + surcharge_amount",
             name="quotations_grand_total_formula",
         ),
-        UniqueConstraint("case_id", "version", name="uq_quotations_case_version"),
+        UniqueConstraint("case_id", "version", name="quotations_case_id_version_key"),
         Index("idx_quotations_case_id", "case_id"),
         Index("idx_quotations_status", "status"),
     )
@@ -189,7 +189,11 @@ class QuotationItem(Base):
         CheckConstraint("unit_sell_price > 0", name="quotation_items_unit_sell_positive"),
         CheckConstraint("line_cost >= 0", name="quotation_items_line_cost_non_negative"),
         CheckConstraint("line_sell > 0", name="quotation_items_line_sell_positive"),
-        UniqueConstraint("quotation_id", "line_no", name="uq_quotation_items_quotation_line"),
+        UniqueConstraint(
+            "quotation_id",
+            "line_no",
+            name="quotation_items_quotation_id_line_no_key",
+        ),
         Index("idx_quotation_items_quotation_id", "quotation_id"),
     )
 
@@ -341,7 +345,11 @@ class PurchaseOrderItem(Base):
         CheckConstraint("quantity > 0", name="purchase_order_items_quantity_positive"),
         CheckConstraint("unit_cost >= 0", name="purchase_order_items_unit_cost_non_negative"),
         CheckConstraint("line_total >= 0", name="purchase_order_items_line_total_non_negative"),
-        UniqueConstraint("purchase_order_id", "line_no", name="uq_purchase_order_items_po_line"),
+        UniqueConstraint(
+            "purchase_order_id",
+            "line_no",
+            name="purchase_order_items_purchase_order_id_line_no_key",
+        ),
         Index("idx_purchase_order_items_po_id", "purchase_order_id"),
     )
 

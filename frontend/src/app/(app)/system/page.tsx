@@ -2,12 +2,15 @@
 
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import {
+  Activity,
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   Loader2,
   Lock,
   Plus,
   RefreshCw,
+  Save,
   Server,
   SlidersHorizontal,
   Users,
@@ -18,6 +21,13 @@ import { ApiError, apiFetch } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import type {
   CreateUserRequest,
+  ErpHealthDetail,
+  ErpSyncLogItem,
+  ErpSyncLogListResponse,
+  ErpSyncMasterResponse,
+  ErpSyncStatus,
+  ErpSyncType,
+  SystemSettings,
   UpdateUserRequest,
   User,
   UserListResponse,
@@ -25,87 +35,234 @@ import type {
 } from "@/lib/types";
 
 type SystemTab = "erp" | "settings" | "users";
+type SyncTypeFilter = "ALL" | ErpSyncType;
+type SyncStatusFilter = "ALL" | ErpSyncStatus;
 
-const CANONICAL_SETTINGS = [
+type SettingKey = Exclude<keyof SystemSettings, "updated_at">;
+
+interface SettingMeta {
+  key: SettingKey;
+  label: string;
+  inputType: "decimal" | "integer" | "text";
+  defaultValue: string;
+  description: string;
+  badge?: string;
+}
+
+const CANONICAL_SETTINGS: SettingMeta[] = [
   {
     key: "default_markup_rate",
     label: "기본 마크업률 (%)",
-    value: "25.00",
-    description: "구매단가 대비 기본 판매가 마크업률",
+    inputType: "decimal",
+    defaultValue: "25.00",
+    description: "구매단가 대비 기본 판매가 마크업률 (단일 원천)",
   },
   {
     key: "min_gross_margin_rate",
     label: "최저 매출총이익률 (%)",
-    value: "15.00",
+    inputType: "decimal",
+    defaultValue: "15.00",
     description: "미달 시 MANAGER 예외 승인 필수",
   },
   {
     key: "quotation_validity_days",
     label: "견적서 기본 유효기간 (일)",
-    value: "30",
+    inputType: "integer",
+    defaultValue: "30",
     description: "견적 발행일 기준 유효기간",
   },
   {
     key: "inspection_shipping_buffer_days",
     label: "검수·선적 준비 버퍼 (일)",
-    value: "7",
-    description: "공급업체 납기 + 내부 검수/선적 기간",
+    inputType: "integer",
+    defaultValue: "7",
+    description: "공급업체 납기 + 내부 검수/선적 준비 기간",
   },
   {
     key: "supplier_quote_due_days",
     label: "공급업체 회신 기본 기한 (일)",
-    value: "5",
+    inputType: "integer",
+    defaultValue: "5",
     description: "SRFQ 발송 후 기본 회신 대기 기한",
   },
   {
     key: "ocr_confidence_threshold",
     label: "OCR 신뢰도 경고 임계치 (%)",
-    value: "70.00",
+    inputType: "decimal",
+    defaultValue: "70.00",
     description: "미만 시 불확실 필드 하이라이트 및 검토 요청",
   },
   {
     key: "rag_similarity_threshold",
     label: "RAG 유사도 임계치",
-    value: "0.65",
-    description: "코사인 유사도 미달 시 환각 차단 응답",
+    inputType: "decimal",
+    defaultValue: "0.65",
+    description: "코사인 유사도 미달 시 환각 차단 응답 (STEP 7 샘플 5종 실측 튜닝)",
+    badge: "잠정값",
   },
   {
     key: "rag_top_k",
     label: "RAG 최대 검색 청크 수",
-    value: "5",
+    inputType: "integer",
+    defaultValue: "5",
     description: "pgvector 상위 검색 청크 개수",
   },
   {
     key: "agent_max_steps",
     label: "Agent 최대 도구 호출 스텝",
-    value: "12",
+    inputType: "integer",
+    defaultValue: "12",
     description: "단일 실행당 최대 스텝 가드레일",
   },
   {
     key: "new_customer_default_payment_terms",
     label: "신규 거래처 기본 결제 조건",
-    value: "30% Advance, 70% Prior to Shipment",
+    inputType: "text",
+    defaultValue: "30% Advance, 70% Prior to Shipment",
     description: "DRAFT 신규 고객사 생성 시 서버 강제 적용",
   },
   {
     key: "supplier_comparison_policy",
     label: "공급업체 비교 정렬 정책",
-    value: "TOTAL_COST_ASC_THEN_LEAD_TIME_ASC",
+    inputType: "text",
+    defaultValue: "TOTAL_COST_ASC_THEN_LEAD_TIME_ASC",
     description: "총액 최저 → 납기 최단 우선 추천",
   },
   {
     key: "gemini_model",
     label: "기본 Gemini LLM 모델",
-    value: "gemini-3.5-flash-lite",
+    inputType: "text",
+    defaultValue: "gemini-3.5-flash-lite",
     description: "문서 추출 및 Agent 추론 기본 모델",
   },
 ];
+
+const DEFAULT_SETTINGS_FORM: Record<SettingKey, string> = Object.fromEntries(
+  CANONICAL_SETTINGS.map((item) => [item.key, item.defaultValue]),
+) as Record<SettingKey, string>;
+
+function formatError(err: unknown, fallback: string): string {
+  if (err instanceof ApiError) {
+    return `${err.code}: ${err.message}`;
+  }
+  return fallback;
+}
+
+function formatTimestamp(iso: string | null | undefined): string {
+  if (!iso) return "-";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString("ko-KR", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
+
+function isErpConnected(health: ErpHealthDetail | null): boolean {
+  if (!health) return false;
+  const s = String(health.status || "").toLowerCase();
+  return ["ok", "connected", "healthy", "up"].includes(s);
+}
+
+function resolveSyncMessage(res: ErpSyncMasterResponse): string {
+  const products =
+    res.products_synced ?? res.synced_products ?? res.synced_count ?? null;
+  const suppliers =
+    res.suppliers_checked ??
+    res.suppliers_synced ??
+    res.synced_suppliers ??
+    null;
+  const parts: string[] = [];
+  if (products !== null) {
+    if (
+      res.products_created !== undefined &&
+      res.products_updated !== undefined
+    ) {
+      parts.push(
+        `품목 ${products}건 (신규 ${res.products_created} / 갱신 ${res.products_updated})`,
+      );
+    } else {
+      parts.push(`품목 ${products}건`);
+    }
+  }
+  if (suppliers !== null) parts.push(`공급업체 조회 ${suppliers}건`);
+  if (res.duration_ms !== undefined && res.duration_ms !== null) {
+    parts.push(`${res.duration_ms}ms`);
+  }
+  if (parts.length > 0) {
+    return `ERP 마스터 동기화 완료 (${parts.join(" · ")})`;
+  }
+  return res.message || "ERP 마스터 동기화가 완료되었습니다.";
+}
+
+function SyncStatusBadge({ status }: { status: ErpSyncStatus }) {
+  if (status === "SUCCESS") {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
+        <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+        SUCCESS
+      </span>
+    );
+  }
+  if (status === "RETRYING") {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800">
+        <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+        RETRYING
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 px-2.5 py-0.5 text-[11px] font-semibold text-rose-700">
+      <span className="h-1.5 w-1.5 rounded-full bg-rose-500" />
+      FAILED
+    </span>
+  );
+}
 
 export default function SystemPage() {
   const { user: currentUser, isManager } = useAuth();
   const [activeTab, setActiveTab] = useState<SystemTab>("erp");
 
-  // Live Users & Roles state (MANAGER only)
+  // -------------------------------------------------------------------------
+  // Tab 1: Live ERP Sync & Logs state
+  // -------------------------------------------------------------------------
+  const [erpHealth, setErpHealth] = useState<ErpHealthDetail | null>(null);
+  const [erpHealthLoading, setErpHealthLoading] = useState(false);
+  const [erpHealthLatencyFallback, setErpHealthLatencyFallback] = useState<
+    number | null
+  >(null);
+
+  const [syncLogs, setSyncLogs] = useState<ErpSyncLogItem[]>([]);
+  const [syncLogsTotal, setSyncLogsTotal] = useState(0);
+  const [syncLogsLoading, setSyncLogsLoading] = useState(false);
+  const [syncTypeFilter, setSyncTypeFilter] = useState<SyncTypeFilter>("ALL");
+  const [syncStatusFilter, setSyncStatusFilter] =
+    useState<SyncStatusFilter>("ALL");
+  const [syncingMaster, setSyncingMaster] = useState(false);
+  const [syncActionError, setSyncActionError] = useState<string | null>(null);
+  const [syncLogsError, setSyncLogsError] = useState<string | null>(null);
+  const [erpSuccess, setErpSuccess] = useState<string | null>(null);
+
+  // -------------------------------------------------------------------------
+  // Tab 2: Live Settings & Policies state
+  // -------------------------------------------------------------------------
+  const [settingsForm, setSettingsForm] = useState<Record<SettingKey, string>>(
+    DEFAULT_SETTINGS_FORM,
+  );
+  const [settingsLoading, setSettingsLoading] = useState(false);
+  const [settingsSaving, setSettingsSaving] = useState(false);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [settingsSuccess, setSettingsSuccess] = useState<string | null>(null);
+  const [settingsDirty, setSettingsDirty] = useState(false);
+
+  // -------------------------------------------------------------------------
+  // Tab 3: Live Users & Roles state (MANAGER only)
+  // -------------------------------------------------------------------------
   const [users, setUsers] = useState<User[]>([]);
   const [usersLoading, setUsersLoading] = useState(false);
   const [usersError, setUsersError] = useState<string | null>(null);
@@ -120,6 +277,157 @@ export default function SystemPage() {
   const [newRole, setNewRole] = useState<UserRole>("STAFF");
   const [creating, setCreating] = useState(false);
 
+  // -------------------------------------------------------------------------
+  // Tab 1 Loaders & Actions
+  // -------------------------------------------------------------------------
+  const loadErpHealth = useCallback(async () => {
+    setErpHealthLoading(true);
+    const started = performance.now();
+    try {
+      const data = await apiFetch<ErpHealthDetail>("/api/v1/erp/health");
+      setErpHealth(data);
+      setErpHealthLatencyFallback(Math.round(performance.now() - started));
+    } catch (err) {
+      setErpHealth({
+        status: "disconnected",
+        error: formatError(err, "Mock ERP 연결 상태를 확인할 수 없습니다."),
+      });
+      setErpHealthLatencyFallback(null);
+    } finally {
+      setErpHealthLoading(false);
+    }
+  }, []);
+
+  const loadSyncLogs = useCallback(async () => {
+    setSyncLogsLoading(true);
+    setSyncLogsError(null);
+    try {
+      const params = new URLSearchParams();
+      if (syncTypeFilter !== "ALL") params.set("sync_type", syncTypeFilter);
+      if (syncStatusFilter !== "ALL") params.set("status", syncStatusFilter);
+      const query = params.toString();
+      const data = await apiFetch<ErpSyncLogListResponse>(
+        `/api/v1/erp/sync-logs${query ? `?${query}` : ""}`,
+      );
+      setSyncLogs(data.items ?? []);
+      setSyncLogsTotal(data.total ?? data.items?.length ?? 0);
+    } catch (err) {
+      setSyncLogsError(
+        formatError(err, "ERP 동기화 로그를 불러오지 못했습니다."),
+      );
+    } finally {
+      setSyncLogsLoading(false);
+    }
+  }, [syncTypeFilter, syncStatusFilter]);
+
+  async function handleRunMasterSync() {
+    setSyncingMaster(true);
+    setSyncActionError(null);
+    setErpSuccess(null);
+    try {
+      const res = await apiFetch<ErpSyncMasterResponse>(
+        "/api/v1/erp/sync/master",
+        { method: "POST" },
+      );
+      setErpSuccess(resolveSyncMessage(res));
+      await Promise.all([loadErpHealth(), loadSyncLogs()]);
+    } catch (err) {
+      setSyncActionError(
+        formatError(err, "Mock ERP 마스터 동기화 실행 중 오류가 발생했습니다."),
+      );
+      await loadSyncLogs();
+    } finally {
+      setSyncingMaster(false);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Tab 2 Loaders & Actions
+  // -------------------------------------------------------------------------
+  const loadSettings = useCallback(async () => {
+    setSettingsLoading(true);
+    setSettingsError(null);
+    try {
+      const data = await apiFetch<SystemSettings>("/api/v1/settings");
+      const nextForm: Record<SettingKey, string> = {
+        ...DEFAULT_SETTINGS_FORM,
+      };
+      for (const meta of CANONICAL_SETTINGS) {
+        const raw = data[meta.key];
+        if (raw !== undefined && raw !== null) {
+          nextForm[meta.key] = String(raw);
+        }
+      }
+      setSettingsForm(nextForm);
+      setSettingsDirty(false);
+    } catch (err) {
+      setSettingsError(formatError(err, "운영 설정값을 불러오지 못했습니다."));
+    } finally {
+      setSettingsLoading(false);
+    }
+  }, []);
+
+  async function handleSaveSettings(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    if (!isManager) return;
+    setSettingsSaving(true);
+    setSettingsError(null);
+    setSettingsSuccess(null);
+
+    try {
+      const payload: Partial<SystemSettings> = {};
+      for (const meta of CANONICAL_SETTINGS) {
+        const rawStr = settingsForm[meta.key].trim();
+        if (meta.inputType === "integer") {
+          const parsed = Number.parseInt(rawStr, 10);
+          if (Number.isNaN(parsed)) {
+            setSettingsError(`'${meta.label}' 항목은 정수여야 합니다.`);
+            setSettingsSaving(false);
+            return;
+          }
+          (payload as Record<string, unknown>)[meta.key] = parsed;
+        } else if (meta.inputType === "decimal") {
+          if (rawStr === "" || Number.isNaN(Number(rawStr))) {
+            setSettingsError(`'${meta.label}' 항목은 숫자여야 합니다.`);
+            setSettingsSaving(false);
+            return;
+          }
+          (payload as Record<string, unknown>)[meta.key] = rawStr;
+        } else {
+          (payload as Record<string, unknown>)[meta.key] = rawStr;
+        }
+      }
+
+      const updated = await apiFetch<SystemSettings>("/api/v1/settings", {
+        method: "PATCH",
+        body: payload,
+      });
+      const syncedForm: Record<SettingKey, string> = {
+        ...DEFAULT_SETTINGS_FORM,
+      };
+      for (const meta of CANONICAL_SETTINGS) {
+        const raw = updated[meta.key];
+        if (raw !== undefined && raw !== null) {
+          syncedForm[meta.key] = String(raw);
+        }
+      }
+      setSettingsForm(syncedForm);
+      setSettingsDirty(false);
+      setSettingsSuccess(
+        "중앙 무역·가격·AI 정책 설정(12개 항목)이 저장되었습니다.",
+      );
+    } catch (err) {
+      setSettingsError(
+        formatError(err, "설정값 저장 중 오류가 발생했습니다."),
+      );
+    } finally {
+      setSettingsSaving(false);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Tab 3 Loaders & Actions (Users & Roles — intact)
+  // -------------------------------------------------------------------------
   const loadUsers = useCallback(async () => {
     if (!isManager) return;
     setUsersLoading(true);
@@ -137,6 +445,24 @@ export default function SystemPage() {
       setUsersLoading(false);
     }
   }, [isManager]);
+
+  useEffect(() => {
+    if (activeTab === "erp") {
+      void loadErpHealth();
+    }
+  }, [activeTab, loadErpHealth]);
+
+  useEffect(() => {
+    if (activeTab === "erp") {
+      void loadSyncLogs();
+    }
+  }, [activeTab, loadSyncLogs]);
+
+  useEffect(() => {
+    if (activeTab === "settings") {
+      void loadSettings();
+    }
+  }, [activeTab, loadSettings]);
 
   useEffect(() => {
     if (activeTab === "users" && isManager) {
@@ -210,6 +536,9 @@ export default function SystemPage() {
     }
   }
 
+  const connected = isErpConnected(erpHealth);
+  const displayLatency = erpHealth?.latency_ms ?? erpHealthLatencyFallback;
+
   return (
     <div className="space-y-5">
       {/* 3 Sub-Tabs */}
@@ -253,16 +582,43 @@ export default function SystemPage() {
         </button>
       </div>
 
-      {/* Tab 1: ERP Sync & Logs */}
+      {/* =================================================================== */}
+      {/* TAB 1: ERP SYNC & LOGS (LIVE)                                       */}
+      {/* =================================================================== */}
       {activeTab === "erp" && (
         <div className="space-y-5">
+          {/* Health & Master Sync Card */}
           <div className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
             <div className="flex flex-wrap items-start justify-between gap-4">
               <div>
-                <div className="inline-flex items-center gap-1.5 rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 text-[11px] font-semibold text-sky-800">
-                  Mock ERP Service (Port 8001)
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 text-[11px] font-semibold text-sky-800">
+                    Mock ERP Service (Port 8001)
+                  </span>
+                  {erpHealthLoading && !erpHealth ? (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[11px] font-medium text-slate-600">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      상태 확인 중...
+                    </span>
+                  ) : connected ? (
+                    <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
+                      <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                      Connected
+                      {displayLatency !== null && (
+                        <span className="inline-flex items-center gap-0.5 font-mono text-[10px] opacity-80">
+                          <Activity className="h-3 w-3" />
+                          {displayLatency}ms
+                        </span>
+                      )}
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 text-[11px] font-semibold text-rose-700">
+                      <AlertTriangle className="h-3 w-3" />
+                      Disconnected
+                    </span>
+                  )}
                 </div>
-                <h2 className="mt-2 text-base font-bold text-slate-900">
+                <h2 className="mt-2.5 text-base font-bold text-slate-900">
                   독립 Mock ERP 연동 상태 및 마스터 동기화
                 </h2>
                 <p className="mt-1 text-xs text-slate-500">
@@ -270,114 +626,364 @@ export default function SystemPage() {
                   (`mock_erp`) 서비스와 `X-ERP-API-Key` 및 UUID `Idempotency-Key`
                   기반으로 통신합니다.
                 </p>
+                {(erpHealth?.error ||
+                  (typeof erpHealth?.details?.error === "string" &&
+                    erpHealth.details.error)) && (
+                  <p className="mt-1.5 text-xs text-rose-600">
+                    연결 오류:{" "}
+                    {erpHealth.error || String(erpHealth.details?.error)}
+                  </p>
+                )}
               </div>
-              <button
-                type="button"
-                disabled
-                className="inline-flex cursor-not-allowed items-center gap-1.5 rounded-lg bg-[#0f172a] px-4 py-2 text-xs font-semibold text-white opacity-60"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                마스터 데이터 즉시 동기화 (STEP 3)
-              </button>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void loadErpHealth()}
+                  disabled={erpHealthLoading}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${erpHealthLoading ? "animate-spin" : ""}`}
+                  />
+                  상태 재확인
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleRunMasterSync()}
+                  disabled={syncingMaster}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#0f172a] px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${syncingMaster ? "animate-spin" : ""}`}
+                  />
+                  {syncingMaster ? "동기화 실행 중..." : "ERP 마스터 동기화 실행"}
+                </button>
+              </div>
             </div>
 
-            <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-2">
-              <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
-                <div className="text-xs font-bold text-slate-800">
-                  장애·재시도 시뮬레이션 테스트 (STEP 8)
-                </div>
-                <p className="mt-1 text-xs text-slate-500">
-                  `ERP_SIMULATION_ENABLED=true` 환경에서 다음 PO 등록 요청 1회에
-                  503 장애를 주입하고, 동일 UUID `Idempotency-Key`로 중복 없이
-                  복구되는 과정을 검증합니다.
+            {syncActionError && (
+              <div className="mt-4 flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700">
+                <AlertCircle className="h-4 w-4 shrink-0" />
+                <span>{syncActionError}</span>
+              </div>
+            )}
+
+            {erpSuccess && (
+              <div className="mt-4 flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-700">
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                <span>{erpSuccess}</span>
+              </div>
+            )}
+
+            <div className="mt-5 rounded-lg border border-slate-200 bg-slate-50/70 px-4 py-3 text-xs text-slate-600">
+              <strong className="text-slate-800">
+                장애·재시도 시뮬레이션 안내 (STEP 8):
+              </strong>{" "}
+              `ERP_SIMULATION_ENABLED=true` 환경에서 PO 등록 503 장애 주입 및
+              동일 UUID `Idempotency-Key` 재시도 복구 패널은 STEP 8 발주 쓰기
+              연동 시 활성화됩니다.
+            </div>
+          </div>
+
+          {/* Sync Logs Table */}
+          <div className="rounded-xl border border-slate-200 bg-white shadow-sm">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-6 py-4">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  ERP 동기화 및 연동 감사 로그 (`GET /api/v1/erp/sync-logs`)
+                </h3>
+                <p className="text-xs text-slate-500">
+                  총 <strong className="text-slate-900">{syncLogsTotal}</strong>
+                  건의 동기화·조회·발주 등록 이력
                 </p>
               </div>
-              <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
-                <div className="text-xs font-bold text-slate-800">
-                  동기화 / 발주 등록 감사 로그
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  aria-label="동기화 유형 필터"
+                  value={syncTypeFilter}
+                  onChange={(e) =>
+                    setSyncTypeFilter(e.target.value as SyncTypeFilter)
+                  }
+                  className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700"
+                >
+                  <option value="ALL">전체 유형</option>
+                  <option value="PRODUCTS_SYNC">PRODUCTS_SYNC</option>
+                  <option value="SUPPLIERS_SYNC">SUPPLIERS_SYNC</option>
+                  <option value="INVENTORY_CHECK">INVENTORY_CHECK</option>
+                  <option value="PO_REGISTER">PO_REGISTER</option>
+                  <option value="PRICE_HISTORY_UPDATE">
+                    PRICE_HISTORY_UPDATE
+                  </option>
+                </select>
+                <select
+                  aria-label="동기화 상태 필터"
+                  value={syncStatusFilter}
+                  onChange={(e) =>
+                    setSyncStatusFilter(e.target.value as SyncStatusFilter)
+                  }
+                  className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-700"
+                >
+                  <option value="ALL">전체 상태</option>
+                  <option value="SUCCESS">SUCCESS</option>
+                  <option value="FAILED">FAILED</option>
+                  <option value="RETRYING">RETRYING</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => void loadSyncLogs()}
+                  disabled={syncLogsLoading}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${syncLogsLoading ? "animate-spin" : ""}`}
+                  />
+                  새로고침
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-4 p-6">
+              {syncLogsError && (
+                <div className="flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700">
+                  <AlertCircle className="h-4 w-4 shrink-0" />
+                  <span>{syncLogsError}</span>
                 </div>
-                <p className="mt-1 text-xs text-slate-500">
-                  `PRODUCTS_SYNC`, `SUPPLIERS_SYNC`, `INVENTORY_CHECK`,
-                  `PO_REGISTER`, `PRICE_HISTORY_UPDATE` 이력이 STEP 3·8에서
-                  표시됩니다.
-                </p>
+              )}
+              <div className="overflow-x-auto rounded-lg border border-slate-200">
+                <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+                  <thead className="bg-slate-50 font-semibold text-slate-600">
+                    <tr>
+                      <th className="px-4 py-3">일시</th>
+                      <th className="px-4 py-3">유형 / 방향</th>
+                      <th className="px-4 py-3">상태</th>
+                      <th className="px-4 py-3">HTTP</th>
+                      <th className="px-4 py-3">지연 (ms)</th>
+                      <th className="px-4 py-3">Idempotency-Key</th>
+                      <th className="px-4 py-3">오류 / 비고</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 bg-white">
+                    {syncLogsLoading && syncLogs.length === 0 ? (
+                      <tr>
+                        <td
+                          colSpan={7}
+                          className="px-4 py-10 text-center text-slate-500"
+                        >
+                          <Loader2 className="mx-auto h-5 w-5 animate-spin text-sky-600" />
+                          <p className="mt-2">동기화 로그를 불러오는 중...</p>
+                        </td>
+                      </tr>
+                    ) : syncLogs.length === 0 ? (
+                      <tr>
+                        <td
+                          colSpan={7}
+                          className="px-4 py-10 text-center text-slate-500"
+                        >
+                          기록된 ERP 동기화 로그가 없습니다. 상단의{" "}
+                          <strong>ERP 마스터 동기화 실행</strong> 버튼을 눌러
+                          동기화를 시작하세요.
+                        </td>
+                      </tr>
+                    ) : (
+                      syncLogs.map((log) => (
+                        <tr key={log.id} className="hover:bg-slate-50/70">
+                          <td className="whitespace-nowrap px-4 py-3 font-mono text-[11px] text-slate-600">
+                            {formatTimestamp(log.created_at)}
+                          </td>
+                          <td className="px-4 py-3">
+                            <span className="font-mono font-semibold text-slate-900">
+                              {log.sync_type}
+                            </span>
+                            <span className="ml-1.5 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                              {log.direction}
+                            </span>
+                          </td>
+                          <td className="px-4 py-3">
+                            <SyncStatusBadge status={log.status} />
+                          </td>
+                          <td className="px-4 py-3 font-mono text-slate-700">
+                            {log.http_status ?? "-"}
+                          </td>
+                          <td className="px-4 py-3 font-mono text-slate-700">
+                            {log.duration_ms !== null &&
+                            log.duration_ms !== undefined
+                              ? `${log.duration_ms}ms`
+                              : "-"}
+                          </td>
+                          <td
+                            className="max-w-[140px] truncate px-4 py-3 font-mono text-[11px] text-slate-500"
+                            title={log.idempotency_key ?? undefined}
+                          >
+                            {log.idempotency_key || "-"}
+                          </td>
+                          <td className="max-w-xs truncate px-4 py-3 text-slate-600">
+                            {log.error_message ? (
+                              <span
+                                className="text-rose-600"
+                                title={log.error_message}
+                              >
+                                {log.error_message}
+                              </span>
+                            ) : log.entity_type ? (
+                              `${log.entity_type}${log.entity_id ? ` #${log.entity_id}` : ""}`
+                            ) : (
+                              "-"
+                            )}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
               </div>
             </div>
           </div>
         </div>
       )}
 
-      {/* Tab 2: Settings & Policies */}
+      {/* =================================================================== */}
+      {/* TAB 2: SETTINGS & POLICIES (LIVE — 12 Canonical Keys)               */}
+      {/* =================================================================== */}
       {activeTab === "settings" && (
-        <div className="rounded-xl border border-slate-200 bg-white shadow-sm">
+        <form
+          onSubmit={handleSaveSettings}
+          className="rounded-xl border border-slate-200 bg-white shadow-sm"
+        >
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-6 py-4">
             <div>
               <h2 className="text-sm font-bold text-slate-900">
                 중앙 무역·가격·AI 정책 설정 (12 Canonical Keys)
               </h2>
               <p className="text-xs text-slate-500">
-                AI Agent는 본 설정값을 읽기 전용으로만 참조하며, 변경은
-                `MANAGER` 권한으로만 가능합니다.
+                `GET / PATCH /api/v1/settings` 실시간 연동 · AI Agent는 본
+                설정값을 읽기 전용으로만 참조하며, 변경은 `MANAGER` 전용입니다.
               </p>
             </div>
-            <button
-              type="button"
-              disabled={!isManager}
-              title={
-                isManager
-                  ? "STEP 5에서 PATCH /api/v1/settings 저장이 활성화됩니다"
-                  : "MANAGER 권한이 필요합니다"
-              }
-              className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold ${
-                isManager
-                  ? "bg-[#0f172a] text-white opacity-70"
-                  : "cursor-not-allowed border border-slate-200 bg-slate-100 text-slate-400"
-              }`}
-            >
-              {!isManager && <Lock className="h-3.5 w-3.5" />}
-              설정 저장 {isManager ? "(STEP 5)" : "(읽기 전용)"}
-            </button>
-          </div>
-
-          {!isManager && (
-            <div className="mx-6 mt-4 flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-800">
-              <Lock className="h-4 w-4 shrink-0 text-amber-600" />
-              STAFF 계정은 정책 설정을 조회만 할 수 있습니다. 수정하려면 MANAGER
-              권한이 필요합니다.
-            </div>
-          )}
-
-          <div className="grid grid-cols-1 gap-4 p-6 md:grid-cols-2">
-            {CANONICAL_SETTINGS.map((setting) => (
-              <div
-                key={setting.key}
-                className="rounded-lg border border-slate-200 bg-slate-50/60 p-4"
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void loadSettings()}
+                disabled={settingsLoading}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
               >
-                <div className="flex items-center justify-between gap-2">
-                  <label className="text-xs font-bold text-slate-800">
-                    {setting.label}
-                  </label>
-                  <span className="font-mono text-[10px] text-slate-400">
-                    {setting.key}
-                  </span>
-                </div>
-                <input
-                  type="text"
-                  defaultValue={setting.value}
-                  readOnly={!isManager}
-                  disabled={!isManager}
-                  className="mt-2 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-900 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-600"
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${settingsLoading ? "animate-spin" : ""}`}
                 />
-                <p className="mt-1.5 text-[11px] text-slate-500">
-                  {setting.description}
-                </p>
-              </div>
-            ))}
+                새로고침
+              </button>
+              <button
+                type="submit"
+                disabled={!isManager || settingsSaving || settingsLoading}
+                title={
+                  isManager
+                    ? "변경된 정책 설정을 저장합니다"
+                    : "MANAGER 권한이 필요합니다"
+                }
+                className={`inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-semibold transition ${
+                  isManager
+                    ? "bg-[#0f172a] text-white hover:bg-slate-800 disabled:opacity-60"
+                    : "cursor-not-allowed border border-slate-200 bg-slate-100 text-slate-400"
+                }`}
+              >
+                {settingsSaving ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : !isManager ? (
+                  <Lock className="h-3.5 w-3.5" />
+                ) : (
+                  <Save className="h-3.5 w-3.5" />
+                )}
+                {isManager
+                  ? settingsDirty
+                    ? "변경사항 저장"
+                    : "설정 저장"
+                  : "설정 저장 (읽기 전용)"}
+              </button>
+            </div>
           </div>
-        </div>
+
+          <div className="space-y-4 p-6">
+            {!isManager && (
+              <div className="flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-800">
+                <Lock className="h-4 w-4 shrink-0 text-amber-600" />
+                STAFF 계정은 정책 설정을 조회만 할 수 있습니다. 수정하려면
+                MANAGER 권한이 필요합니다.
+              </div>
+            )}
+
+            {settingsError && (
+              <div className="flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700">
+                <AlertCircle className="h-4 w-4 shrink-0" />
+                <span>{settingsError}</span>
+              </div>
+            )}
+
+            {settingsSuccess && (
+              <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-700">
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                <span>{settingsSuccess}</span>
+              </div>
+            )}
+
+            {settingsLoading ? (
+              <div className="flex items-center justify-center py-12 text-xs text-slate-500">
+                <Loader2 className="mr-2 h-5 w-5 animate-spin text-sky-600" />
+                정책 설정값을 불러오는 중...
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                {CANONICAL_SETTINGS.map((setting) => (
+                  <div
+                    key={setting.key}
+                    className="rounded-lg border border-slate-200 bg-slate-50/60 p-4"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <label
+                        htmlFor={`setting-${setting.key}`}
+                        className="flex items-center gap-1.5 text-xs font-bold text-slate-800"
+                      >
+                        <span>{setting.label}</span>
+                        {setting.badge && (
+                          <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
+                            {setting.badge}
+                          </span>
+                        )}
+                      </label>
+                      <span className="font-mono text-[10px] text-slate-400">
+                        {setting.key}
+                      </span>
+                    </div>
+                    <input
+                      id={`setting-${setting.key}`}
+                      type={setting.inputType === "integer" ? "number" : "text"}
+                      step={setting.inputType === "integer" ? "1" : undefined}
+                      value={settingsForm[setting.key]}
+                      onChange={(e) => {
+                        setSettingsForm((prev) => ({
+                          ...prev,
+                          [setting.key]: e.target.value,
+                        }));
+                        setSettingsDirty(true);
+                        setSettingsSuccess(null);
+                      }}
+                      readOnly={!isManager}
+                      disabled={!isManager}
+                      className="mt-2 w-full rounded-md border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-900 focus:border-sky-500 focus:outline-none disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-600"
+                    />
+                    <p className="mt-1.5 text-[11px] text-slate-500">
+                      {setting.description}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </form>
       )}
 
-      {/* Tab 3: Users & Roles (LIVE API WIRED for MANAGER) */}
+      {/* =================================================================== */}
+      {/* TAB 3: USERS & ROLES (LIVE API WIRED for MANAGER — intact)          */}
+      {/* =================================================================== */}
       {activeTab === "users" && (
         <div className="rounded-xl border border-slate-200 bg-white shadow-sm">
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-6 py-4">
@@ -523,7 +1129,9 @@ export default function SystemPage() {
                       disabled={creating}
                       className="inline-flex items-center gap-1.5 rounded-md bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-60"
                     >
-                      {creating && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                      {creating && (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      )}
                       계정 생성
                     </button>
                   </div>

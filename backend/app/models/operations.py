@@ -111,7 +111,7 @@ class KnowledgeChunk(Base):
             "knowledge_document_id",
             "page_number",
             "chunk_index",
-            name="uq_knowledge_chunks_doc_page_chunk",
+            name="knowledge_chunks_knowledge_document_id_page_number_chunk_in_key",
         ),
         Index("idx_knowledge_chunks_doc_page", "knowledge_document_id", "page_number"),
         Index(

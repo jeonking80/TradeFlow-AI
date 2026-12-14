@@ -5,12 +5,12 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import get_settings
 from app.core.errors import RequestIDMiddleware, register_exception_handlers
-from app.routers import auth, health, users
+from app.routers import auth, customers, erp, health, products, settings, users
 
 
 def create_app() -> FastAPI:
     """Construct and configure the TradeFlow AI FastAPI application."""
-    settings = get_settings()
+    app_settings = get_settings()
 
     app = FastAPI(
         title="TradeFlow AI Backend",
@@ -21,7 +21,7 @@ def create_app() -> FastAPI:
     app.add_middleware(RequestIDMiddleware)
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=settings.cors_origin_list,
+        allow_origins=app_settings.cors_origin_list,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -39,6 +39,10 @@ def create_app() -> FastAPI:
         prefix=f"{api_prefix}/auth/users",
         include_in_schema=False,
     )
+    app.include_router(customers.router, prefix=api_prefix)
+    app.include_router(products.router, prefix=api_prefix)
+    app.include_router(erp.router, prefix=api_prefix)
+    app.include_router(settings.router, prefix=api_prefix)
 
     return app
 
