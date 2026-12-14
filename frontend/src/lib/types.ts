@@ -1280,3 +1280,73 @@ export const CASE_STATUS_META: Record<
     dotClass: "bg-zinc-400",
   },
 };
+
+// ---------------------------------------------------------------------------
+// Knowledge Base & RAG Search (/api/v1/knowledge)
+// ---------------------------------------------------------------------------
+
+export type KnowledgeCategory =
+  | "SALES_POLICY"
+  | "QUOTATION_GUIDE"
+  | "PRODUCT_CATALOG"
+  | "CUSTOMER_GUIDE"
+  | "TRADE_MANUAL"
+  | "OTHER";
+
+export type KnowledgeIndexStatus = "PENDING" | "INDEXED" | "FAILED";
+
+export interface KnowledgeDocumentItem {
+  id: number;
+  knowledge_doc_id: number;
+  title: string;
+  category: KnowledgeCategory;
+  original_filename: string;
+  file_sha256: string;
+  page_count: number | null;
+  chunk_count: number;
+  index_status: KnowledgeIndexStatus;
+  error_message: string | null;
+  uploaded_by: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface KnowledgeDocumentListResponse {
+  items: KnowledgeDocumentItem[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+}
+
+export interface KnowledgeDeleteResponse {
+  deleted: boolean;
+  knowledge_doc_id: number;
+}
+
+export interface KnowledgeCitation {
+  knowledge_doc_id: number;
+  document_title: string;
+  document_name: string;
+  category: KnowledgeCategory;
+  page_number: number;
+  chunk_index: number;
+  similarity_score: number;
+  excerpt: string;
+}
+
+export interface KnowledgeQueryRequest {
+  question: string;
+  top_k?: number;
+  category?: KnowledgeCategory;
+}
+
+export interface KnowledgeQueryResponse {
+  question: string;
+  answer: string;
+  has_sufficient_evidence: boolean;
+  citations: KnowledgeCitation[];
+  applied_threshold: number;
+  top_similarity: number | null;
+}
+

@@ -34,6 +34,7 @@ _SAFE_DB_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
 _TRUNCATE_TABLES_SQL = (
     "TRUNCATE TABLE "
+    "knowledge_chunks, knowledge_documents, "
     "commercial_invoices, purchase_order_items, purchase_orders, "
     "quotation_items, quotations, email_drafts, pending_clarifications, "
     "agent_tool_calls, agent_runs, "

@@ -285,15 +285,15 @@ class SearchKnowledgeToolArgs(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    query: str = Field(min_length=1, max_length=500, description="Policy or catalog search query.")
+    query: str = Field(min_length=2, max_length=500, description="Policy or catalog search query.")
     top_k: int = Field(default=5, ge=1, le=10, description="Maximum matching excerpts to return.")
 
     @field_validator("query")
     @classmethod
     def _clean_query(cls, value: str) -> str:
         cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("query must not be blank.")
+        if len(cleaned) < 2:
+            raise ValueError("query must contain at least 2 non-whitespace characters.")
         return cleaned
 
 

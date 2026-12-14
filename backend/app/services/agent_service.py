@@ -61,6 +61,7 @@ from app.services.pricing_service import (
     get_setting_int,
     is_postgresql,
 )
+from app.services.rag_service import EmbeddingDriver
 
 logger = logging.getLogger(__name__)
 
@@ -811,6 +812,7 @@ def run_agent(
     erp_client: ErpClient,
     llm_driver: AgentLlmDriver | None = None,
     extraction_service: DocumentExtractionService | None = None,
+    embedding_driver: EmbeddingDriver | None = None,
     resumed_from_run_id: int | None = None,
 ) -> AgentRun:
     """Execute one DB-state-driven AI Agent run with 12-tool allowlist and step guards."""
@@ -889,6 +891,7 @@ def run_agent(
         current_user=current_user,
         erp_client=erp_client,
         extraction_service=extraction_service,
+        embedding_driver=embedding_driver,
     )
 
     step_count = 0
@@ -984,6 +987,31 @@ def run_agent(
                         response_for_llm["extracted_data"],
                         max_length=500,
                     )
+                elif call.tool_name == "search_knowledge":
+                    for list_key in ("matches", "results"):
+                        raw_entries = response_for_llm.get(list_key)
+                        if isinstance(raw_entries, list):
+                            sanitized_entries: list[Any] = []
+                            for entry in raw_entries:
+                                if isinstance(entry, dict):
+                                    entry_copy = dict(entry)
+                                    if isinstance(entry_copy.get("excerpt"), str):
+                                        entry_copy["excerpt"] = wrap_untrusted_text(
+                                            entry_copy["excerpt"],
+                                            max_length=600,
+                                        )
+                                    for meta_key in ("document_title", "document_name", "title"):
+                                        if isinstance(entry_copy.get(meta_key), str):
+                                            entry_copy[meta_key] = sanitize_untrusted_text(
+                                                entry_copy[meta_key],
+                                                max_length=255,
+                                            )
+                                    sanitized_entries.append(entry_copy)
+                                else:
+                                    sanitized_entries.append(
+                                        _wrap_untrusted_structure(entry, max_length=600)
+                                    )
+                            response_for_llm[list_key] = sanitized_entries
                 tool_response_entries.append(
                     {
                         "tool_name": call.tool_name,
@@ -1076,6 +1104,7 @@ def resume_agent_run(
     erp_client: ErpClient,
     llm_driver: AgentLlmDriver | None = None,
     extraction_service: DocumentExtractionService | None = None,
+    embedding_driver: EmbeddingDriver | None = None,
 ) -> AgentRun:
     """Immutably resume a prior AgentRun by creating a new AgentRun linked via resumed_from_run_id.
 
@@ -1155,5 +1184,6 @@ def resume_agent_run(
         erp_client=erp_client,
         llm_driver=llm_driver,
         extraction_service=extraction_service,
+        embedding_driver=embedding_driver,
         resumed_from_run_id=orig_run.id,
     )

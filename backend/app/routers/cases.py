@@ -98,6 +98,7 @@ from app.services.pricing_service import (
     get_setting_int,
     q2,
 )
+from app.services.rag_service import EmbeddingDriver, get_embedding_driver
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/cases", tags=["cases"])
@@ -982,6 +983,7 @@ def answer_clarification(
     erp_client: ErpClient = Depends(get_erp_client),
     llm_driver: AgentLlmDriver | None = Depends(get_agent_llm_driver),
     extraction_service: DocumentExtractionService = Depends(get_extraction_service),
+    embedding_driver: EmbeddingDriver | None = Depends(get_embedding_driver),
 ) -> ClarificationAnswerResponse:
     """Resolve a pending clarification and restore previous_status once all are resolved."""
     case = _get_case_or_404(db, case_id)
@@ -1218,6 +1220,7 @@ def answer_clarification(
             erp_client=erp_client,
             llm_driver=llm_driver,
             extraction_service=extraction_service,
+            embedding_driver=embedding_driver,
         )
         resumed_run_id = resumed.id
         db.refresh(case)

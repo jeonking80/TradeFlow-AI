@@ -94,6 +94,12 @@ from app.services.pricing_service import (
     is_postgresql,
     q2,
 )
+from app.services.rag_service import (
+    INSUFFICIENT_EVIDENCE_ANSWER,
+    EmbeddingDriver,
+    count_indexed_knowledge_chunks,
+    search_knowledge_chunks,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +147,7 @@ class ToolExecutionContext:
     current_user: User | None
     erp_client: ErpClient
     extraction_service: DocumentExtractionService | None = None
+    embedding_driver: EmbeddingDriver | None = None
     tool_timeout_seconds: float = TOOL_TIMEOUT_SECONDS
 
 
@@ -1563,7 +1570,34 @@ def _tool_search_knowledge(
     q_tokens = _tokenize(query)
     q_norm = _normalize_alnum(query)
 
-    # 1) Query indexed knowledge_chunks if available (ready for STEP 7 pgvector)
+    # 1) Real pgvector RAG search when indexed chunks exist AND an embedding driver or
+    #    Gemini API key is available. Strictly enforces hallucination blocking (never fabricates
+    #    results when 0 chunks meet rag_similarity_threshold).
+    indexed_chunk_count = count_indexed_knowledge_chunks(db)
+    if indexed_chunk_count > 0 and (
+        ctx.embedding_driver is not None or bool(get_settings().gemini_api_key.strip())
+    ):
+        search_res = search_knowledge_chunks(
+            db,
+            query=query,
+            top_k=args.top_k,
+            embedding_driver=ctx.embedding_driver,
+        )
+        results = [citation.model_dump() for citation in search_res.citations]
+        rag_output: dict[str, Any] = {
+            "query": query,
+            "has_sufficient_evidence": bool(results),
+            "applied_threshold": search_res.applied_threshold,
+            "top_similarity": search_res.top_similarity,
+            "matches": results,
+            "results": results,
+            "source": "pgvector_rag",
+        }
+        if not results:
+            rag_output["message"] = INSUFFICIENT_EVIDENCE_ANSWER
+        return ToolExecutionOutcome(output=rag_output)
+
+    # 2) Lexical fallback over knowledge_chunks (used only when no embedding driver / API key)
     chunk_rows = list(
         db.execute(
             select(KnowledgeChunk, KnowledgeDocument)
@@ -1602,6 +1636,7 @@ def _tool_search_knowledge(
                     "source": "knowledge_chunks",
                     "has_sufficient_evidence": True,
                     "matches": matches,
+                    "results": matches,
                 }
             )
 
@@ -1733,7 +1768,8 @@ def _tool_search_knowledge(
                 "source": "system_policy_and_catalog",
                 "has_sufficient_evidence": False,
                 "matches": [],
-                "message": "등록된 사내 문서에서 해당 질문에 대한 근거를 찾을 수 없습니다.",
+                "results": [],
+                "message": INSUFFICIENT_EVIDENCE_ANSWER,
             }
         )
 
@@ -1743,6 +1779,7 @@ def _tool_search_knowledge(
             "source": "system_policy_and_catalog",
             "has_sufficient_evidence": True,
             "matches": top_matches,
+            "results": top_matches,
         }
     )
 

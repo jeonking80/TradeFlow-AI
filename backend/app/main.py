@@ -14,6 +14,7 @@ from app.routers import (
     erp,
     health,
     invoices,
+    knowledge,
     products,
     purchase_orders,
     quotations,
@@ -62,6 +63,7 @@ def create_app() -> FastAPI:
     app.include_router(purchase_orders.router, prefix=api_prefix)
     app.include_router(invoices.router, prefix=api_prefix)
     app.include_router(agent.router, prefix=api_prefix)
+    app.include_router(knowledge.router, prefix=api_prefix)
     app.include_router(erp.router, prefix=api_prefix)
     app.include_router(settings.router, prefix=api_prefix)
 

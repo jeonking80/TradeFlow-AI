@@ -29,6 +29,7 @@ from app.services.agent_service import (
 )
 from app.services.erp_client import ErpClient, get_erp_client
 from app.services.extraction_service import DocumentExtractionService, get_extraction_service
+from app.services.rag_service import EmbeddingDriver, get_embedding_driver
 
 router = APIRouter(prefix="/agent", tags=["agent"])
 
@@ -41,6 +42,7 @@ def create_agent_run(
     erp_client: ErpClient = Depends(get_erp_client),
     llm_driver: AgentLlmDriver | None = Depends(get_agent_llm_driver),
     extraction_service: DocumentExtractionService = Depends(get_extraction_service),
+    embedding_driver: EmbeddingDriver | None = Depends(get_embedding_driver),
 ) -> AgentRunResponse:
     """Start a new DB-state-driven AI Agent execution run."""
     run = run_agent(
@@ -52,6 +54,7 @@ def create_agent_run(
         erp_client=erp_client,
         llm_driver=llm_driver,
         extraction_service=extraction_service,
+        embedding_driver=embedding_driver,
     )
     return serialize_agent_run(db, run)
 
@@ -65,6 +68,7 @@ def resume_existing_agent_run(
     erp_client: ErpClient = Depends(get_erp_client),
     llm_driver: AgentLlmDriver | None = Depends(get_agent_llm_driver),
     extraction_service: DocumentExtractionService = Depends(get_extraction_service),
+    embedding_driver: EmbeddingDriver | None = Depends(get_embedding_driver),
 ) -> AgentRunResponse:
     """Immutably resume a prior run as a NEW AgentRun linked via resumed_from_run_id."""
     effective_payload = payload or AgentRunResumeRequest()
@@ -77,6 +81,7 @@ def resume_existing_agent_run(
         erp_client=erp_client,
         llm_driver=llm_driver,
         extraction_service=extraction_service,
+        embedding_driver=embedding_driver,
     )
     return serialize_agent_run(db, run)
 

@@ -48,8 +48,9 @@ CANONICAL_SYSTEM_SETTINGS: list[tuple[str, Any, str]] = [
     ),
     (
         "rag_similarity_threshold",
-        0.65,
-        "Minimum cosine similarity score required for RAG evidence citation",
+        0.67,
+        "Minimum cosine similarity score required for RAG evidence citation "
+        "(tuned on gemini-embedding-2 768d)",
     ),
     (
         "rag_top_k",
