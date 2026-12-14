@@ -429,6 +429,7 @@ export interface DocumentListItem {
   injection_warning: boolean;
   missing_fields: string[];
   uncertain_fields: UncertainField[];
+  unmatched_part_numbers?: string[];
   uploaded_by: number | null;
   reviewed_by: number | null;
   reviewed_at: string | null;
@@ -438,7 +439,6 @@ export interface DocumentListItem {
 export interface DocumentDetailResponse extends DocumentListItem {
   raw_text: string | null;
   extracted_data: Record<string, unknown> | null;
-  unmatched_part_numbers?: string[];
 }
 
 export interface DocumentUploadResponse {
@@ -483,6 +483,635 @@ export interface DocumentReviewResponse {
   reviewed_by: number | null;
   reviewed_at: string | null;
 }
+
+// ---------------------------------------------------------------------------
+// Trade Cases, Procurement, Quotations, POs & Invoices (STEP 5)
+// ---------------------------------------------------------------------------
+
+export type FulfillmentSource = "PENDING" | "INVENTORY" | "PROCUREMENT";
+
+export type SelectionMode = "SINGLE" | "SPLIT";
+
+export type SupplierRfqStatus =
+  | "DRAFT"
+  | "SENT_CONFIRMED"
+  | "QUOTED"
+  | "OVERDUE"
+  | "CANCELLED";
+
+export type QuotationStatus =
+  | "DRAFT"
+  | "PENDING_APPROVAL"
+  | "APPROVED"
+  | "REJECTED"
+  | "SUPERSEDED";
+
+export type PoStatus =
+  | "CREATED"
+  | "ERP_SYNC_PENDING"
+  | "ERP_SYNCED"
+  | "ERP_SYNC_FAILED"
+  | "CANCELLED";
+
+export type InvoiceStatus = "ISSUED" | "VOID";
+
+export type EmailDraftType =
+  | "SUPPLIER_RFQ"
+  | "SUPPLIER_REMINDER"
+  | "CUSTOMER_QUOTATION_REPLY"
+  | "CLARIFICATION_REQUEST";
+
+export type ClarificationType =
+  | "NEW_CUSTOMER"
+  | "PRODUCT_MISMATCH"
+  | "UNREGISTERED_PRICE_OR_SUPPLIER"
+  | "ORIGIN_MISMATCH"
+  | "INCOTERMS_SURCHARGE"
+  | "OCR_UNCERTAIN"
+  | "OTHER";
+
+export type ClarificationStatus = "PENDING" | "RESOLVED" | "DISMISSED";
+
+export type AgentRunStatus = "RUNNING" | "PAUSED" | "COMPLETED" | "FAILED";
+
+export type AgentStopReason =
+  | "NEEDS_CLARIFICATION"
+  | "WAITING_SUPPLIER_QUOTES"
+  | "QUOTATION_CREATED"
+  | "MAX_STEPS_REACHED"
+  | "COMPLETED"
+  | "ERROR";
+
+export interface CaseListItem {
+  id: number;
+  case_no: string;
+  status: CaseStatus;
+  previous_status: CaseStatus | null;
+  customer_id: number | null;
+  customer_name: string | null;
+  incoterms: string;
+  port_of_loading: string;
+  port_of_discharge: string | null;
+  requested_delivery_days: number | null;
+  requires_manual_surcharge: boolean;
+  surcharge_amount: string;
+  surcharge_confirmed: boolean;
+  selection_mode: SelectionMode;
+  item_count: number;
+  latest_quotation_no: string | null;
+  latest_quotation_status: QuotationStatus | null;
+  latest_grand_total: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CaseListResponse {
+  items: CaseListItem[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+}
+
+export interface CreateCaseItemInput {
+  line_no: number;
+  raw_part_number?: string | null;
+  raw_description: string;
+  quantity: number;
+  unit?: string;
+}
+
+export interface CreateCaseRequest {
+  customer_id?: number | null;
+  incoterms?: string;
+  port_of_loading?: string;
+  port_of_discharge?: string | null;
+  requested_delivery_days?: number | null;
+  requested_delivery_text?: string | null;
+  items?: CreateCaseItemInput[];
+}
+
+export interface UpdateCaseRequest {
+  customer_id?: number | null;
+  incoterms?: string;
+  port_of_loading?: string;
+  port_of_discharge?: string | null;
+  requested_delivery_days?: number | null;
+  requested_delivery_text?: string | null;
+  surcharge_amount?: string;
+  surcharge_note?: string | null;
+  surcharge_confirmed?: boolean;
+}
+
+export interface CaseItemDetail {
+  id: number;
+  case_item_id?: number;
+  line_no: number;
+  raw_part_number: string | null;
+  raw_description?: string | null;
+  raw_product_name?: string | null;
+  product_cache_id: number | null;
+  matched_part_number?: string | null;
+  matched_product_name?: string | null;
+  part_number?: string | null;
+  product_name?: string | null;
+  hs_code: string | null;
+  origin_country: string | null;
+  quantity: number;
+  unit: string;
+  erp_available_qty: number | null;
+  fulfillment_source: FulfillmentSource;
+  confirmed_unit_cost: string | null;
+  selected_supplier_id?: number | null;
+  selected_erp_supplier_id?: number | null;
+  selected_supplier_quote_id?: number | null;
+  selected_erp_supplier_code?: string | null;
+  selected_supplier_name?: string | null;
+  selected_quote_item_id?: number | null;
+  is_uncertain?: boolean;
+}
+
+export interface CaseDocumentSummary {
+  id?: number;
+  document_id?: number;
+  file_name?: string;
+  original_filename?: string;
+  document_type: DocumentType;
+  extraction_method: ExtractionMethod | null;
+  ocr_confidence: string | number | null;
+  is_uncertain: boolean;
+  review_status: ReviewStatus;
+  injection_warning?: boolean;
+  created_at: string;
+}
+
+export interface ClarificationItem {
+  id: number;
+  clarification_id?: number;
+  case_id?: number;
+  agent_run_id?: number | null;
+  clarification_type: ClarificationType;
+  target_case_item_id?: number | null;
+  question_text: string;
+  options_json?: Array<Record<string, unknown>>;
+  status: ClarificationStatus;
+  response_json?: Record<string, unknown> | null;
+  resolved_by?: number | null;
+  resolved_at?: string | null;
+  created_at: string;
+}
+
+export interface InventoryCheckItem {
+  case_item_id: number;
+  line_no?: number;
+  part_number: string | null;
+  product_name?: string | null;
+  requested_qty?: number;
+  quantity?: number;
+  available_qty?: number | null;
+  erp_available_qty?: number | null;
+  fulfillment_source: FulfillmentSource;
+  avg_purchase_price?: string | null;
+  confirmed_unit_cost?: string | null;
+}
+
+export interface InventoryCheckResponse {
+  case_id: number;
+  all_items_in_stock: boolean;
+  inventory_item_count: number;
+  procurement_item_count: number;
+  items: InventoryCheckItem[];
+}
+
+export interface SrfqItem {
+  id: number;
+  srfq_id?: number;
+  srfq_no: string;
+  case_id: number;
+  erp_supplier_id?: number;
+  erp_supplier_code: string | null;
+  supplier_name: string;
+  supplier_email?: string | null;
+  status: SupplierRfqStatus;
+  due_date: string | null;
+  items_snapshot_json?: Array<Record<string, unknown>>;
+  email_subject?: string | null;
+  email_body_draft?: string | null;
+  reminder_draft?: string | null;
+  sent_confirmed_by?: number | null;
+  sent_confirmed_at?: string | null;
+  created_at: string;
+}
+
+export interface CreateSupplierRfqsRequest {
+  supplier_codes?: string[];
+  due_date?: string | null;
+  notes?: string | null;
+}
+
+export interface CreateSupplierRfqsResponse {
+  case_id: number;
+  case_status: CaseStatus;
+  created_srfqs: SrfqItem[];
+  email_draft_ids: number[];
+}
+
+export interface UpdateSupplierRfqRequest {
+  status?: "SENT_CONFIRMED" | "OVERDUE" | "CANCELLED";
+  due_date?: string | null;
+}
+
+export interface SupplierQuoteItemDetail {
+  id?: number;
+  supplier_quote_item_id?: number;
+  quote_item_id?: number;
+  case_item_id: number;
+  part_number?: string | null;
+  product_name?: string | null;
+  quantity: number;
+  unit_price: string;
+  line_total: string;
+  quoted_origin: string | null;
+  master_origin?: string | null;
+  origin_mismatch_flag: boolean;
+  lead_time_days?: number | null;
+  notes?: string | null;
+}
+
+export interface SupplierQuoteDetail {
+  id?: number;
+  supplier_quote_id?: number;
+  case_id?: number;
+  supplier_rfq_id?: number | null;
+  document_id?: number | null;
+  erp_supplier_id?: number;
+  erp_supplier_code: string | null;
+  supplier_name: string;
+  currency?: string;
+  total_amount?: string;
+  total_cost?: string;
+  lead_time_days: number | null;
+  lead_time_text?: string | null;
+  valid_until?: string | null;
+  is_complete?: boolean;
+  is_complete_quote?: boolean;
+  comparison_rank?: number | null;
+  rank?: number | null;
+  is_recommended: boolean;
+  is_selected: boolean;
+  has_origin_mismatch?: boolean;
+  origin_mismatches?: SupplierComparisonOriginMismatch[];
+  received_at?: string;
+  selected_at?: string | null;
+  items: SupplierQuoteItemDetail[];
+}
+
+export interface SupplierComparisonOriginMismatch {
+  part_number: string;
+  master_origin: string | null;
+  quoted_origin: string | null;
+}
+
+export interface SupplierComparisonQuoteItem {
+  supplier_quote_item_id?: number;
+  case_item_id?: number;
+  quote_item_id?: number;
+  part_number: string;
+  quantity: number;
+  unit_price: string;
+  line_total: string;
+  quoted_origin: string | null;
+  master_origin?: string | null;
+  origin_mismatch_flag: boolean;
+}
+
+export interface SupplierComparisonQuote {
+  supplier_quote_id: number;
+  erp_supplier_code: string | null;
+  supplier_name: string;
+  total_cost: string;
+  lead_time_days: number | null;
+  rank: number | null;
+  is_recommended: boolean;
+  is_selected?: boolean;
+  is_complete?: boolean;
+  is_complete_quote?: boolean;
+  origin_mismatches: SupplierComparisonOriginMismatch[];
+  items: SupplierComparisonQuoteItem[];
+}
+
+export interface SupplierComparisonResponse {
+  case_id: number;
+  comparison_rule: string;
+  recommended_supplier_quote_id: number | null;
+  recommended_erp_supplier_code: string | null;
+  recommended_supplier_name: string | null;
+  quotes: SupplierComparisonQuote[];
+}
+
+export interface SplitItemSelection {
+  case_item_id: number;
+  supplier_quote_item_id: number;
+}
+
+export interface SelectSupplierQuoteRequest {
+  selection_mode: SelectionMode;
+  supplier_quote_id?: number;
+  item_selections?: SplitItemSelection[];
+  selection_reason?: string;
+}
+
+export interface SelectSupplierQuoteResponse {
+  case_id: number;
+  selection_mode: SelectionMode;
+  selected_erp_supplier_code?: string | null;
+  selected_total_cost: string;
+  purchase_price_recorded_to_erp?: boolean;
+  ready_for_quotation?: boolean;
+}
+
+export interface QuotationItemResponse {
+  id?: number;
+  line_no?: number;
+  case_item_id?: number;
+  part_number: string;
+  product_name: string;
+  hs_code: string;
+  origin_country: string;
+  fulfillment_source: FulfillmentSource;
+  quantity: number;
+  unit?: string;
+  unit_cost: string;
+  markup_rate?: string;
+  unit_sell_price: string;
+  line_cost?: string;
+  line_total?: string;
+  line_sell?: string;
+  origin_mismatch_flag?: boolean;
+}
+
+export interface QuotationResponse {
+  id?: number;
+  quotation_id?: number;
+  quotation_no: string;
+  case_id: number;
+  version: number;
+  status: QuotationStatus;
+  currency: string;
+  incoterms: string;
+  port_of_loading: string;
+  port_of_discharge: string | null;
+  requires_manual_surcharge: boolean;
+  surcharge_amount: string;
+  surcharge_note: string | null;
+  surcharge_confirmed: boolean;
+  delivery_terms?: string | null;
+  delivery_lead_time_days?: number | null;
+  delivery_lead_time_text?: string | null;
+  payment_terms: string;
+  valid_until?: string | null;
+  validity_days?: number | null;
+  markup_rate?: string;
+  applied_markup_rate?: string;
+  total_cost: string;
+  total_sell: string;
+  grand_total: string;
+  gross_profit: string;
+  gross_margin_rate: string;
+  min_gross_margin_rate?: string;
+  min_gross_margin_threshold?: string;
+  is_below_min_margin: boolean;
+  required_approver_role?: UserRole;
+  approved_by?: number | null;
+  approved_at?: string | null;
+  approval_comment?: string | null;
+  created_at?: string;
+  items: QuotationItemResponse[];
+}
+
+export interface CreateQuotationRequest {
+  case_id: number;
+  markup_rate?: string;
+  incoterms?: string;
+  port_of_loading?: string;
+  port_of_discharge?: string | null;
+  surcharge_amount?: string;
+  surcharge_note?: string | null;
+  surcharge_confirmed?: boolean;
+  payment_terms?: string;
+  validity_days?: number;
+}
+
+export interface UpdateQuotationRequest {
+  markup_rate?: string;
+  incoterms?: string;
+  port_of_loading?: string;
+  port_of_discharge?: string | null;
+  surcharge_amount?: string;
+  surcharge_note?: string | null;
+  surcharge_confirmed?: boolean;
+  payment_terms?: string;
+  validity_days?: number;
+}
+
+export interface ApproveQuotationRequest {
+  approval_comment?: string;
+  generate_reply_email_draft: boolean;
+}
+
+export interface ApproveQuotationResponse {
+  quotation_id: number;
+  quotation_no: string;
+  version: number;
+  status: QuotationStatus;
+  approved_by: number;
+  approved_role: UserRole;
+  approved_at: string;
+  case_status: CaseStatus;
+  reply_email_draft_id?: number | null;
+}
+
+export interface RejectQuotationRequest {
+  reject_reason: string;
+  cancel_case: boolean;
+}
+
+export interface PurchaseOrderItemResponse {
+  id?: number;
+  line_no?: number;
+  part_number: string;
+  product_name: string;
+  quantity: number;
+  unit?: string;
+  unit_cost: string;
+  line_total: string;
+}
+
+export interface PurchaseOrderResponse {
+  id?: number;
+  po_id?: number;
+  po_no: string;
+  case_id: number;
+  quotation_id?: number;
+  erp_supplier_id?: number;
+  erp_supplier_code: string | null;
+  supplier_name: string;
+  currency: string;
+  total_amount: string;
+  idempotency_key: string;
+  status: PoStatus;
+  erp_po_id?: number | null;
+  erp_po_no: string | null;
+  erp_synced_at?: string | null;
+  expected_delivery_date?: string | null;
+  delivery_terms?: string | null;
+  payment_terms?: string | null;
+  notes?: string | null;
+  excluded_inventory_item_count?: number;
+  created_at?: string;
+  items: PurchaseOrderItemResponse[];
+}
+
+export interface CreatePurchaseOrderRequest {
+  case_id: number;
+  expected_delivery_date?: string | null;
+  notes?: string | null;
+}
+
+export interface CommercialInvoiceItem {
+  line_no?: number;
+  part_number: string;
+  product_name?: string;
+  hs_code: string;
+  origin_country: string;
+  quantity: number;
+  unit?: string;
+  unit_sell_price: string;
+  line_total: string;
+}
+
+export interface CommercialInvoiceResponse {
+  id?: number;
+  invoice_id?: number;
+  invoice_no: string;
+  case_id: number;
+  quotation_id: number;
+  quotation_no?: string | null;
+  currency: string;
+  incoterms: string;
+  port_of_loading: string;
+  port_of_discharge: string;
+  shipment_date: string;
+  vessel_or_flight?: string | null;
+  payment_terms: string;
+  surcharge_amount: string;
+  total_sell?: string;
+  subtotal_amount?: string;
+  grand_total?: string;
+  total_amount?: string;
+  status?: InvoiceStatus;
+  case_status?: CaseStatus;
+  issued_at?: string;
+  created_at?: string;
+  items?: CommercialInvoiceItem[];
+  items_snapshot_json?: CommercialInvoiceItem[];
+}
+
+export interface CreateInvoiceRequest {
+  case_id: number;
+  shipment_date: string;
+  vessel_or_flight?: string | null;
+  payment_terms?: string;
+}
+
+export interface EmailDraftItem {
+  id: number;
+  email_draft_id?: number;
+  case_id: number;
+  draft_type: EmailDraftType;
+  recipient_name: string | null;
+  recipient_email: string | null;
+  subject: string;
+  body: string;
+  created_by_agent_run_id?: number | null;
+  created_by_user_id?: number | null;
+  created_at: string;
+}
+
+export interface CreateEmailDraftRequest {
+  draft_type: EmailDraftType;
+  srfq_id?: number;
+  quotation_id?: number;
+  recipient_name?: string;
+  recipient_email?: string;
+}
+
+export interface AgentToolCallSummary {
+  id?: number;
+  step_no: number;
+  tool_name: string;
+  status: "SUCCESS" | "FAILED" | "BLOCKED";
+  duration_ms: number | null;
+  input_args_json?: Record<string, unknown>;
+  output_result_json?: Record<string, unknown> | null;
+  error_message?: string | null;
+  created_at?: string;
+}
+
+export interface AgentRunSummary {
+  id: number;
+  agent_run_id?: number;
+  case_id: number | null;
+  resumed_from_run_id: number | null;
+  trigger_source?: string;
+  user_prompt?: string | null;
+  start_case_status?: CaseStatus | null;
+  end_case_status?: CaseStatus | null;
+  run_status: AgentRunStatus;
+  stop_reason: AgentStopReason | null;
+  summary_message?: string | null;
+  error_message?: string | null;
+  step_count?: number;
+  started_at: string;
+  finished_at: string | null;
+  tool_calls?: AgentToolCallSummary[];
+}
+
+export interface CaseDetailResponse {
+  id: number;
+  case_no: string;
+  status: CaseStatus;
+  previous_status: CaseStatus | null;
+  customer_id: number | null;
+  customer_name: string | null;
+  customer_country: string | null;
+  customer_payment_terms: string | null;
+  incoterms: string;
+  port_of_loading: string;
+  port_of_discharge: string | null;
+  requested_delivery_days: number | null;
+  requested_delivery_text: string | null;
+  requires_manual_surcharge: boolean;
+  surcharge_amount: string;
+  surcharge_note: string | null;
+  surcharge_confirmed: boolean;
+  selection_mode: SelectionMode;
+  cancel_reason: string | null;
+  cancelled_at: string | null;
+  created_at: string;
+  updated_at: string;
+  items: CaseItemDetail[];
+  documents: CaseDocumentSummary[];
+  clarifications: ClarificationItem[];
+  supplier_rfqs: SrfqItem[];
+  supplier_quotes: SupplierQuoteDetail[];
+  quotations: QuotationResponse[];
+  purchase_orders: PurchaseOrderResponse[];
+  invoices: CommercialInvoiceResponse[];
+  email_drafts: EmailDraftItem[];
+  agent_runs: AgentRunSummary[];
+}
+
 
 // ---------------------------------------------------------------------------
 // Case Status Constants

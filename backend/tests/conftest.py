@@ -13,13 +13,19 @@ from sqlalchemy.schema import CreateTable
 from app.core.security import create_access_token
 from app.db import get_db
 from app.main import create_app
-from app.models.agent import AgentRun, PendingClarification
+from app.models.agent import AgentRun, AgentToolCall, EmailDraft, PendingClarification
 from app.models.cases import Document, RfqCase, RfqCaseItem
 from app.models.enums import UserRole
 from app.models.master import Customer, ProductCache, ProductTradeMeta, User
 from app.models.operations import ErpSyncLog, SystemSetting
 from app.models.procurement import SupplierQuote, SupplierQuoteItem, SupplierRfq
-from app.models.trade_docs import PurchaseOrder, Quotation
+from app.models.trade_docs import (
+    CommercialInvoice,
+    PurchaseOrder,
+    PurchaseOrderItem,
+    Quotation,
+    QuotationItem,
+)
 from app.seed import seed_database
 
 
@@ -55,9 +61,14 @@ def db_session() -> Generator[Session, None, None]:
         SupplierQuote,
         SupplierQuoteItem,
         AgentRun,
+        AgentToolCall,
         PendingClarification,
+        EmailDraft,
         Quotation,
+        QuotationItem,
         PurchaseOrder,
+        PurchaseOrderItem,
+        CommercialInvoice,
         ErpSyncLog,
         SystemSetting,
     ):
