@@ -1,6 +1,8 @@
 """Application configuration loaded via pydantic-settings."""
 
+import os
 from functools import lru_cache
+from pathlib import Path
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -50,8 +52,9 @@ class Settings(BaseSettings):
         alias="CORS_ORIGINS",
     )
 
-    # Local storage path
-    storage_dir: str = Field(default="/app/storage", alias="STORAGE_DIR")
+    # Local storage path & upload limits
+    storage_dir: str = Field(default="/app/uploads", alias="STORAGE_DIR")
+    max_upload_bytes: int = Field(default=20 * 1024 * 1024, alias="MAX_UPLOAD_BYTES")
 
     @field_validator("tradeflow_db_url")
     @classmethod
@@ -65,6 +68,20 @@ class Settings(BaseSettings):
     def cors_origin_list(self) -> list[str]:
         """Parse comma-separated CORS origins into a clean list."""
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+    @property
+    def resolved_storage_dir(self) -> Path:
+        """Resolve writable upload storage directory, falling back to backend/storage/uploads."""
+        target = Path(self.storage_dir)
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            if os.access(target, os.W_OK):
+                return target
+        except OSError:
+            pass
+        fallback = Path(__file__).resolve().parents[1] / "storage" / "uploads"
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
 
 
 @lru_cache(maxsize=1)

@@ -144,7 +144,11 @@ export async function apiFetch<T>(
 
   let preparedBody: BodyInit | undefined;
   if (body !== undefined && body !== null) {
-    if (body instanceof FormData || typeof body === "string") {
+    if (body instanceof FormData) {
+      // Browser must set multipart/form-data with boundary automatically.
+      headers.delete("Content-Type");
+      preparedBody = body;
+    } else if (typeof body === "string") {
       preparedBody = body;
     } else {
       if (!headers.has("Content-Type")) {
@@ -201,4 +205,96 @@ export async function apiFetch<T>(
   }
 
   return parsed as T;
+}
+
+function parseFilenameFromDisposition(
+  disposition: string | null,
+  fallback: string,
+): string {
+  if (!disposition) return fallback;
+  const utf8Match = disposition.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
+  if (utf8Match?.[1]) {
+    const raw = utf8Match[1].trim().replace(/^"|"$/g, "");
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return raw;
+    }
+  }
+  const plainMatch = disposition.match(/filename\s*=\s*(?:"([^"]+)"|([^;]+))/i);
+  const matched = plainMatch?.[1] || plainMatch?.[2];
+  return matched ? matched.trim() : fallback;
+}
+
+export async function apiDownloadBlob(
+  path: string,
+  fallbackFilename: string,
+): Promise<void> {
+  const url = path.startsWith("http")
+    ? path
+    : `${API_BASE_URL}${path.startsWith("/") ? path : `/${path}`}`;
+
+  const headers = new Headers();
+  const token = getStoredToken();
+  if (token) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+
+  const response = await fetch(url, {
+    method: "GET",
+    headers,
+  });
+
+  if (!response.ok) {
+    const contentType = response.headers.get("content-type") || "";
+    let parsed: ApiErrorResponse | null = null;
+    if (contentType.includes("application/json")) {
+      try {
+        parsed = (await response.json()) as ApiErrorResponse;
+      } catch {
+        parsed = null;
+      }
+    } else {
+      try {
+        const text = await response.text();
+        parsed = text ? { message: text } : null;
+      } catch {
+        parsed = null;
+      }
+    }
+
+    const apiError = parseErrorPayload(response.status, parsed);
+    if (response.status === 401) {
+      setStoredToken(null);
+      if (
+        typeof window !== "undefined" &&
+        window.location.pathname !== "/login"
+      ) {
+        window.location.href = "/login";
+      }
+    }
+    throw apiError;
+  }
+
+  const blob = await response.blob();
+  const filename = parseFilenameFromDisposition(
+    response.headers.get("content-disposition"),
+    fallbackFilename,
+  );
+
+  if (typeof window === "undefined") {
+    return;
+  }
+
+  const objectUrl = window.URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = objectUrl;
+  anchor.download = filename;
+  anchor.style.display = "none";
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  window.setTimeout(() => {
+    window.URL.revokeObjectURL(objectUrl);
+  }, 1000);
 }

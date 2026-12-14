@@ -5,7 +5,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import get_settings
 from app.core.errors import RequestIDMiddleware, register_exception_handlers
-from app.routers import auth, customers, erp, health, products, settings, users
+from app.routers import auth, customers, documents, erp, health, products, settings, users
 
 
 def create_app() -> FastAPI:
@@ -25,6 +25,7 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["Content-Disposition", "X-Request-ID"],
     )
 
     register_exception_handlers(app)
@@ -41,6 +42,7 @@ def create_app() -> FastAPI:
     )
     app.include_router(customers.router, prefix=api_prefix)
     app.include_router(products.router, prefix=api_prefix)
+    app.include_router(documents.router, prefix=api_prefix)
     app.include_router(erp.router, prefix=api_prefix)
     app.include_router(settings.router, prefix=api_prefix)
 

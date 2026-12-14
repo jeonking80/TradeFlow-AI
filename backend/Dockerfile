@@ -23,7 +23,7 @@ COPY entrypoint.sh ./entrypoint.sh
 RUN pip install --upgrade pip && \
     pip install --no-cache-dir ".[dev]" && \
     chmod +x /app/entrypoint.sh && \
-    mkdir -p /app/storage/uploads /app/storage/pdfs /app/storage/inbox
+    mkdir -p /app/uploads /app/storage/uploads /app/storage/pdfs /app/storage/inbox
 
 EXPOSE 8000
 

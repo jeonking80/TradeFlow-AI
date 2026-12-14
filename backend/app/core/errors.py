@@ -73,6 +73,16 @@ class ErpRequestError(AppError):
     default_code = "ERP_REQUEST_FAILED"
 
 
+class LlmUnavailableError(AppError):
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    default_code = "LLM_UNAVAILABLE"
+
+
+class OcrUnavailableError(AppError):
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    default_code = "OCR_UNAVAILABLE"
+
+
 def get_request_id(request: Request) -> str:
     """Retrieve or generate a correlation request ID for the current request."""
     req_id = getattr(request.state, "request_id", None)

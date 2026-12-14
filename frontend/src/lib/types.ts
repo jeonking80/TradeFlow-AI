@@ -355,6 +355,134 @@ export interface SystemSettings {
 }
 
 // ---------------------------------------------------------------------------
+// Documents & OCR Review (STEP 4 — /api/v1/documents)
+// ---------------------------------------------------------------------------
+
+export type DocumentType = "CUSTOMER_RFQ" | "SUPPLIER_QUOTE" | "KNOWLEDGE_DOC";
+
+export type UploadDocumentType = "CUSTOMER_RFQ" | "SUPPLIER_QUOTE";
+
+export type ExtractionMethod =
+  | "PYMUPDF"
+  | "TESSERACT_OCR"
+  | "OPENPYXL"
+  | "PLAIN_TEXT";
+
+export type ReviewStatus = "PENDING_REVIEW" | "CONFIRMED";
+
+export interface UncertainField {
+  field: string;
+  reason: string;
+}
+
+export interface CustomerRfqItemExtracted {
+  line_no: number;
+  extracted_part_number: string | null;
+  raw_description: string;
+  quantity: number;
+  unit: string;
+}
+
+export interface CustomerRfqExtracted {
+  customer_name?: string | null;
+  contact_email?: string | null;
+  incoterms?: string | null;
+  port_of_discharge?: string | null;
+  requested_delivery_text?: string | null;
+  requested_delivery_days?: number | null;
+  requires_manual_surcharge?: boolean;
+  items: CustomerRfqItemExtracted[];
+}
+
+export interface SupplierQuoteItemExtracted {
+  line_no: number;
+  extracted_part_number: string | null;
+  raw_description: string;
+  quantity: number;
+  unit_price: string | number | null;
+  quoted_origin?: string | null;
+  lead_time_days?: number | null;
+}
+
+export interface SupplierQuoteExtracted {
+  supplier_name?: string | null;
+  erp_supplier_code?: string | null;
+  currency?: string | null;
+  lead_time_days?: number | null;
+  valid_until?: string | null;
+  items: SupplierQuoteItemExtracted[];
+}
+
+export interface DocumentListItem {
+  document_id: number;
+  file_name: string;
+  mime_type: string;
+  file_size_bytes: number;
+  file_hash_sha256: string;
+  document_type: DocumentType;
+  extraction_method: ExtractionMethod | null;
+  ocr_confidence: string | number | null;
+  is_uncertain: boolean;
+  review_status: ReviewStatus;
+  case_id: number | null;
+  case_no: string | null;
+  injection_warning: boolean;
+  missing_fields: string[];
+  uncertain_fields: UncertainField[];
+  uploaded_by: number | null;
+  reviewed_by: number | null;
+  reviewed_at: string | null;
+  created_at: string;
+}
+
+export interface DocumentDetailResponse extends DocumentListItem {
+  raw_text: string | null;
+  extracted_data: Record<string, unknown> | null;
+}
+
+export interface DocumentUploadResponse {
+  document_id: number;
+  file_name: string;
+  file_hash_sha256: string;
+  document_type: DocumentType;
+  extraction_method: ExtractionMethod | null;
+  ocr_confidence: string | number | null;
+  is_uncertain: boolean;
+  review_status: ReviewStatus;
+  case_id: number | null;
+  case_no: string | null;
+  extracted_data: Record<string, unknown> | null;
+  uncertain_fields: UncertainField[];
+  missing_fields: string[];
+  injection_warning: boolean;
+  created_at: string;
+}
+
+export interface DocumentListResponse {
+  items: DocumentListItem[];
+  total: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+}
+
+export interface DocumentReviewRequest {
+  confirmed_data: Record<string, unknown>;
+  review_notes?: string;
+  erp_supplier_code?: string;
+}
+
+export interface DocumentReviewResponse {
+  document_id: number;
+  review_status: ReviewStatus;
+  case_id: number | null;
+  case_no: string | null;
+  case_status: CaseStatus | null;
+  reviewed_by: number | null;
+  reviewed_at: string | null;
+}
+
+// ---------------------------------------------------------------------------
 // Case Status Constants
 // ---------------------------------------------------------------------------
 

@@ -13,10 +13,11 @@ from sqlalchemy.schema import CreateTable
 from app.core.security import create_access_token
 from app.db import get_db
 from app.main import create_app
-from app.models.cases import RfqCase
+from app.models.cases import Document, RfqCase, RfqCaseItem
 from app.models.enums import UserRole
 from app.models.master import Customer, ProductCache, ProductTradeMeta, User
 from app.models.operations import ErpSyncLog, SystemSetting
+from app.models.procurement import SupplierQuote, SupplierQuoteItem, SupplierRfq
 from app.seed import seed_database
 
 
@@ -46,6 +47,11 @@ def db_session() -> Generator[Session, None, None]:
         ProductCache,
         ProductTradeMeta,
         RfqCase,
+        RfqCaseItem,
+        Document,
+        SupplierRfq,
+        SupplierQuote,
+        SupplierQuoteItem,
         ErpSyncLog,
         SystemSetting,
     ):

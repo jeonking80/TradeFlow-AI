@@ -1,6 +1,7 @@
 """Real PostgreSQL integration tests for STEP 3 & Alembic zero-drift verification.
 
-Runs against the live PostgreSQL `tradeflow` database (`TRADEFLOW_DB_URL`), verifying:
+Runs exclusively against the isolated PostgreSQL `tradeflow_test` database
+(`TEST_TRADEFLOW_DB_URL`), leaving the development `tradeflow` DB untouched:
 - `alembic upgrade head` & `alembic check` exit code 0 (zero ORM/DB drift)
 - Customer CRUD + DRAFT approval & two-step bypass guards + STAFF/MANAGER create RBAC
 - `POST /api/v1/erp/sync/master` populates `products_cache` + `suppliers_json` & `erp_sync_logs`
@@ -12,81 +13,30 @@ Runs against the live PostgreSQL `tradeflow` database (`TRADEFLOW_DB_URL`), veri
 
 from __future__ import annotations
 
-import os
-import subprocess
-import sys
 from collections.abc import Generator
-from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, text
-from sqlalchemy.exc import OperationalError
+from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.config import get_settings
 from app.core.security import create_access_token
 from app.db import get_db
 from app.main import create_app
 from app.models.enums import UserRole
 from app.models.master import ProductCache, User
-from app.seed import seed_database
 from app.services.erp_client import ErpClient, get_erp_client
-
-BACKEND_DIR = Path(__file__).resolve().parent.parent
-DEFAULT_PG_URL = "postgresql+psycopg://tradeflow:tradeflow_dev_pw@localhost:5432/tradeflow"
-
-
-def _resolve_pg_url() -> str:
-    raw = os.environ.get("TRADEFLOW_DB_URL") or get_settings().tradeflow_db_url or DEFAULT_PG_URL
-    if raw.startswith("postgresql://"):
-        return raw.replace("postgresql://", "postgresql+psycopg://", 1)
-    return raw
-
-
-def _check_postgres_reachable(db_url: str) -> bool:
-    if not db_url.startswith("postgresql"):
-        return False
-    engine = create_engine(db_url, pool_pre_ping=True)
-    try:
-        with engine.connect() as conn:
-            conn.execute(text("SELECT 1"))
-        return True
-    except OperationalError:
-        return False
-    finally:
-        engine.dispose()
-
-
-PG_URL = _resolve_pg_url()
-PG_AVAILABLE = _check_postgres_reachable(PG_URL)
-
-pytestmark = pytest.mark.skipif(
-    not PG_AVAILABLE,
-    reason=f"PostgreSQL database not reachable at configured TRADEFLOW_DB_URL ({PG_URL})",
+from tests.pg_test_utils import (
+    ensure_postgres_or_skip_or_fail,
+    ensure_test_database_ready,
+    resolve_test_pg_url,
+    run_alembic_against,
+    truncate_and_reseed,
 )
 
-
-def _alembic_bin() -> str:
-    candidate = Path(sys.executable).parent / "alembic"
-    if candidate.is_file():
-        return str(candidate)
-    return "alembic"
-
-
-def _run_alembic(*args: str) -> subprocess.CompletedProcess[str]:
-    env = os.environ.copy()
-    env["TRADEFLOW_DB_URL"] = PG_URL
-    return subprocess.run(
-        [_alembic_bin(), *args],
-        cwd=str(BACKEND_DIR),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+TEST_PG_URL = resolve_test_pg_url()
 
 
 def _mock_erp_client_for_pg(*, fail_connect: bool = False) -> ErpClient:
@@ -226,29 +176,12 @@ def _mock_erp_client_for_pg(*, fail_connect: bool = False) -> ErpClient:
     )
 
 
-def _truncate_and_reseed(session_factory: sessionmaker[Session]) -> None:
-    with session_factory() as db:
-        db.execute(
-            text(
-                "TRUNCATE TABLE "
-                "erp_sync_logs, rfq_case_items, rfq_cases, "
-                "product_trade_meta, products_cache, customers, "
-                "system_settings, users "
-                "RESTART IDENTITY CASCADE"
-            )
-        )
-        db.commit()
-        seed_database(db)
-
-
 @pytest.fixture(scope="module")
 def pg_engine():
-    upgrade = _run_alembic("upgrade", "head")
-    assert upgrade.returncode == 0, (
-        f"alembic upgrade head failed:\n{upgrade.stdout}\n{upgrade.stderr}"
-    )
+    ensure_postgres_or_skip_or_fail(TEST_PG_URL)
+    ensure_test_database_ready(TEST_PG_URL)
 
-    engine = create_engine(PG_URL, pool_pre_ping=True, future=True)
+    engine = create_engine(TEST_PG_URL, pool_pre_ping=True, future=True)
     yield engine
     engine.dispose()
 
@@ -264,7 +197,7 @@ def pg_client(
         autoflush=False,
         expire_on_commit=False,
     )
-    _truncate_and_reseed(SessionFactory)
+    truncate_and_reseed(SessionFactory, db_url=TEST_PG_URL)
 
     with SessionFactory() as db:
         staff = db.query(User).filter(User.email == "staff@tradeflow.local").one()
@@ -296,13 +229,13 @@ def pg_client(
         with TestClient(app) as tc:
             yield tc, staff_token, manager_token, SessionFactory
     finally:
-        # Leave PostgreSQL in clean seeded demo state after every test
-        _truncate_and_reseed(SessionFactory)
+        # Leave isolated test DB in clean seeded demo state after every test
+        truncate_and_reseed(SessionFactory, db_url=TEST_PG_URL)
 
 
 def test_alembic_check_zero_drift(pg_engine) -> None:
-    """Alembic check against real PostgreSQL must report zero schema/constraint drift."""
-    result = _run_alembic("check")
+    """Alembic check against isolated PostgreSQL test DB must report zero drift."""
+    result = run_alembic_against(TEST_PG_URL, "check")
     assert result.returncode == 0, (
         f"alembic check detected drift!\nSTDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
     )

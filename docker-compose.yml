@@ -69,11 +69,13 @@ services:
       ERP_API_KEY: ${ERP_API_KEY:-dev-mock-erp-api-key}
       ERP_SIMULATION_ENABLED: ${ERP_SIMULATION_ENABLED:-true}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      STORAGE_DIR: ${STORAGE_DIR:-/app/uploads}
     ports:
       - "8000:8000"
     volumes:
-      - uploads:/app/storage
+      - uploads:/app/uploads
       - ./scripts:/app/scripts:ro
+      - ./sample_data:/app/sample_data:ro
     depends_on:
       db:
         condition: service_healthy
