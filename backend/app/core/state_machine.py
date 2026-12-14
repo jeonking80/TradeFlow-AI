@@ -1,7 +1,22 @@
 """Deterministic 8-state CaseStatus transition validator for TradeFlow AI."""
 
+from __future__ import annotations
+
+from sqlalchemy import exists, select
+from sqlalchemy.orm import Session
+
 from app.core.errors import ConflictError, ForbiddenError, InvalidStateTransitionError
-from app.models.enums import CaseStatus, UserRole
+from app.models.agent import PendingClarification
+from app.models.cases import RfqCase, RfqCaseItem
+from app.models.enums import (
+    CaseStatus,
+    ClarificationStatus,
+    FulfillmentSource,
+    PurchaseOrderStatus,
+    QuotationStatus,
+    UserRole,
+)
+from app.models.trade_docs import PurchaseOrder, Quotation
 
 TERMINAL_STATES: frozenset[CaseStatus] = frozenset(
     {
@@ -91,19 +106,25 @@ def validate_transition(
     previous_status: CaseStatus | None = None,
     actor_role: UserRole | None = None,
     is_agent: bool = False,
-    has_pending_clarifications: bool = False,
+    has_pending_clarifications: bool | None = None,
     all_items_in_stock: bool | None = None,
-    has_erp_synced_po: bool = False,
-    is_below_min_margin: bool = False,
-    requires_manual_surcharge: bool = False,
-    surcharge_confirmed: bool = False,
+    has_erp_synced_po: bool | None = None,
+    is_below_min_margin: bool | None = None,
+    requires_manual_surcharge: bool | None = None,
+    surcharge_confirmed: bool | None = None,
     allow_clarification_to_srfq: bool = False,
 ) -> CaseStatus:
     """Validate a case state transition against structural, business, and RBAC guards.
 
+    All guard flags default to ``None`` and FAIL CLOSED whenever a transition requires
+    that guard so callers cannot accidentally bypass checks by omitting arguments.
+    Prefer :func:`validate_case_transition` when a DB session and :class:`RfqCase` are
+    available so all guards are queried authoritatively from PostgreSQL.
+
     Raises:
         InvalidStateTransitionError (409): For illegal state transitions, terminal states,
-            unresolved clarifications, stock-shortcut violations, or invalid clarification resume.
+            unresolved or unverified clarifications, stock-shortcut violations, missing
+            required guard flags, or invalid clarification resume targets.
         ConflictError (409): For unconfirmed manual CIF/non-FOB surcharge.
         ForbiddenError (403): For AI agent attempts on human-only transitions or STAFF attempts
             on MANAGER-only actions (low-margin approval, cancelling ORDERED + ERP_SYNCED PO).
@@ -139,30 +160,50 @@ def validate_transition(
             details=base_details,
         )
 
-    # 4. Cancellation RBAC guard: ORDERED + ERP_SYNCED PO requires MANAGER
+    # 4. Cancellation RBAC guard: ORDERED + ERP_SYNCED PO requires MANAGER (fail-closed)
     if target_status == CaseStatus.CANCELLED:
-        if (
-            current_status == CaseStatus.ORDERED
-            and has_erp_synced_po
-            and actor_role != UserRole.MANAGER
-        ):
-            raise ForbiddenError(
-                "Cancelling an ORDERED case with an ERP-synced PO requires MANAGER approval.",
-                code="MANAGER_APPROVAL_REQUIRED",
-                details={
-                    **base_details,
-                    "has_erp_synced_po": True,
-                    "required_role": UserRole.MANAGER.value,
-                },
-            )
+        if current_status == CaseStatus.ORDERED:
+            if has_erp_synced_po is None:
+                if actor_role != UserRole.MANAGER:
+                    raise ForbiddenError(
+                        "Cancelling an ORDERED case requires verifying ERP PO sync state "
+                        "or MANAGER approval.",
+                        code="MANAGER_APPROVAL_REQUIRED",
+                        details={
+                            **base_details,
+                            "has_erp_synced_po": None,
+                            "required_role": UserRole.MANAGER.value,
+                        },
+                    )
+                raise InvalidStateTransitionError(
+                    "has_erp_synced_po must be explicitly evaluated before cancelling an ORDERED "
+                    "case.",
+                    details={**base_details, "has_erp_synced_po": None},
+                )
+            if has_erp_synced_po is True and actor_role != UserRole.MANAGER:
+                raise ForbiddenError(
+                    "Cancelling an ORDERED case with an ERP-synced PO requires MANAGER approval.",
+                    code="MANAGER_APPROVAL_REQUIRED",
+                    details={
+                        **base_details,
+                        "has_erp_synced_po": True,
+                        "required_role": UserRole.MANAGER.value,
+                    },
+                )
         return target_status
 
-    # 5. Clarification resolution rules (NEEDS_CLARIFICATION -> previous_status)
+    # 5. Clarification resolution rules (NEEDS_CLARIFICATION -> previous_status, fail-closed)
     if current_status == CaseStatus.NEEDS_CLARIFICATION:
-        if has_pending_clarifications:
+        if has_pending_clarifications is not False:
+            msg = (
+                "Cannot leave NEEDS_CLARIFICATION while pending clarifications remain unresolved."
+                if has_pending_clarifications is True
+                else "has_pending_clarifications must be explicitly verified as False before "
+                "leaving NEEDS_CLARIFICATION."
+            )
             raise InvalidStateTransitionError(
-                "Cannot leave NEEDS_CLARIFICATION while pending clarifications remain unresolved.",
-                details={**base_details, "has_pending_clarifications": True},
+                msg,
+                details={**base_details, "has_pending_clarifications": has_pending_clarifications},
             )
         expected_resume = get_clarification_resume_status(previous_status)
         if target_status != expected_resume:
@@ -190,11 +231,17 @@ def validate_transition(
         CaseStatus.WAITING_SUPPLIER_QUOTES,
         CaseStatus.QUOTATION_PENDING_APPROVAL,
     }:
-        if has_pending_clarifications:
-            raise InvalidStateTransitionError(
+        if has_pending_clarifications is not False:
+            msg = (
                 f"Cannot transition from RECEIVED to '{target_status.value}' "
-                "while unresolved clarifications exist.",
-                details={**base_details, "has_pending_clarifications": True},
+                "while unresolved clarifications exist."
+                if has_pending_clarifications is True
+                else f"has_pending_clarifications must be explicitly verified as False before "
+                f"transitioning from RECEIVED to '{target_status.value}'."
+            )
+            raise InvalidStateTransitionError(
+                msg,
+                details={**base_details, "has_pending_clarifications": has_pending_clarifications},
             )
         if (
             target_status == CaseStatus.QUOTATION_PENDING_APPROVAL
@@ -207,22 +254,33 @@ def validate_transition(
             )
         return target_status
 
-    # 7. Quotation approval guards (non-FOB surcharge confirmation & low-margin MANAGER guard)
+    # 7. Quotation approval guards (fail-closed on omitted margin or surcharge flags)
     if (
         current_status == CaseStatus.QUOTATION_PENDING_APPROVAL
         and target_status == CaseStatus.APPROVED
     ):
-        if requires_manual_surcharge and not surcharge_confirmed:
+        if requires_manual_surcharge is None:
+            raise InvalidStateTransitionError(
+                "requires_manual_surcharge must be explicitly evaluated before approving a "
+                "quotation.",
+                details={**base_details, "requires_manual_surcharge": None},
+            )
+        if requires_manual_surcharge is True and surcharge_confirmed is not True:
             raise ConflictError(
                 "Manual surcharge must be confirmed before approving a non-FOB quotation.",
                 code="SURCHARGE_NOT_CONFIRMED",
                 details={
                     **base_details,
                     "requires_manual_surcharge": True,
-                    "surcharge_confirmed": False,
+                    "surcharge_confirmed": surcharge_confirmed,
                 },
             )
-        if is_below_min_margin and actor_role != UserRole.MANAGER:
+        if is_below_min_margin is None:
+            raise InvalidStateTransitionError(
+                "is_below_min_margin must be explicitly evaluated before approving a quotation.",
+                details={**base_details, "is_below_min_margin": None},
+            )
+        if is_below_min_margin is True and actor_role != UserRole.MANAGER:
             raise ForbiddenError(
                 "Approving a quotation below minimum gross margin requires MANAGER role.",
                 code="MANAGER_APPROVAL_REQUIRED",
@@ -235,3 +293,109 @@ def validate_transition(
         return target_status
 
     return target_status
+
+
+def validate_case_transition(
+    db: Session,
+    case: RfqCase,
+    target_status: CaseStatus,
+    *,
+    actor_role: UserRole | None = None,
+    is_agent: bool = False,
+    quotation_id: int | None = None,
+    allow_clarification_to_srfq: bool = False,
+) -> CaseStatus:
+    """Authoritative DB-backed transition guard querying all state flags from PostgreSQL."""
+    has_pending_clarifications = bool(
+        db.execute(
+            select(
+                exists().where(
+                    PendingClarification.case_id == case.id,
+                    PendingClarification.status == ClarificationStatus.PENDING.value,
+                )
+            )
+        ).scalar()
+    )
+
+    item_sources = list(
+        db.execute(
+            select(RfqCaseItem.fulfillment_source).where(RfqCaseItem.case_id == case.id)
+        ).scalars()
+    )
+    all_items_in_stock = bool(item_sources) and all(
+        source == FulfillmentSource.INVENTORY.value for source in item_sources
+    )
+
+    has_erp_synced_po = bool(
+        db.execute(
+            select(
+                exists().where(
+                    PurchaseOrder.case_id == case.id,
+                    PurchaseOrder.status == PurchaseOrderStatus.ERP_SYNCED.value,
+                )
+            )
+        ).scalar()
+    )
+
+    is_below_min_margin: bool | None = None
+    requires_manual_surcharge: bool | None = None
+    surcharge_confirmed: bool | None = None
+
+    if (
+        case.status == CaseStatus.QUOTATION_PENDING_APPROVAL
+        and target_status == CaseStatus.APPROVED
+    ):
+        active_statuses = (
+            QuotationStatus.DRAFT.value,
+            QuotationStatus.PENDING_APPROVAL.value,
+        )
+        if quotation_id is not None:
+            quotation = db.execute(
+                select(Quotation).where(
+                    Quotation.id == quotation_id,
+                    Quotation.case_id == case.id,
+                    Quotation.status.in_(active_statuses),
+                )
+            ).scalar_one_or_none()
+        else:
+            quotation = db.execute(
+                select(Quotation)
+                .where(
+                    Quotation.case_id == case.id,
+                    Quotation.status.in_(active_statuses),
+                )
+                .order_by(Quotation.version.desc(), Quotation.id.desc())
+                .limit(1)
+            ).scalar_one_or_none()
+
+        if quotation is not None:
+            is_below_min_margin = bool(quotation.is_below_min_margin)
+            case_req = bool(case.requires_manual_surcharge)
+            quo_req = bool(quotation.requires_manual_surcharge)
+            requires_manual_surcharge = case_req or quo_req
+            if not requires_manual_surcharge:
+                surcharge_confirmed = False
+            elif case_req and quo_req:
+                surcharge_confirmed = bool(
+                    case.surcharge_confirmed and quotation.surcharge_confirmed
+                )
+            elif case_req:
+                surcharge_confirmed = bool(case.surcharge_confirmed)
+            else:
+                surcharge_confirmed = bool(quotation.surcharge_confirmed)
+
+    return validate_transition(
+        case.status,
+        target_status,
+        case_id=case.id,
+        previous_status=case.previous_status,
+        actor_role=actor_role,
+        is_agent=is_agent,
+        has_pending_clarifications=has_pending_clarifications,
+        all_items_in_stock=all_items_in_stock,
+        has_erp_synced_po=has_erp_synced_po,
+        is_below_min_margin=is_below_min_margin,
+        requires_manual_surcharge=requires_manual_surcharge,
+        surcharge_confirmed=surcharge_confirmed,
+        allow_clarification_to_srfq=allow_clarification_to_srfq,
+    )

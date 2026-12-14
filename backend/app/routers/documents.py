@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import hashlib
+import logging
 import math
-import re
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
@@ -24,6 +23,7 @@ from app.core.errors import (
     ForbiddenError,
     InvalidStateTransitionError,
     NotFoundError,
+    ValidationError,
 )
 from app.core.security import get_current_user
 from app.db import get_db
@@ -44,6 +44,7 @@ from app.schemas.documents import (
     UploadDocumentType,
     format_decimal_2_optional,
 )
+from app.services.erp_client import ErpClient, get_erp_client
 from app.services.extraction_service import (
     DocumentExtractionService,
     get_extraction_service,
@@ -58,6 +59,7 @@ from app.services.ocr_service import (
     validate_upload_filename,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/documents", tags=["documents"])
 
 DECIMAL_2 = Decimal("0.01")
@@ -69,7 +71,6 @@ _BLOCKED_REVIEW_CASE_STATUSES: frozenset[CaseStatus] = frozenset(
         CaseStatus.CANCELLED,
     }
 )
-_TRAILING_DIGITS_RE = re.compile(r"(\d+)$")
 
 
 def _is_postgresql(db: Session) -> bool:
@@ -167,7 +168,67 @@ def _resolve_case_no_map(db: Session, case_ids: set[int]) -> dict[int, str]:
     return {int(row[0]): str(row[1]) for row in rows}
 
 
-def _to_upload_response(doc: Document, case_no: str | None) -> DocumentUploadResponse:
+def _extract_rfq_candidate_part_numbers(doc: Document) -> list[tuple[str, str]]:
+    """Return deduplicated (display, normalized_upper) part numbers from CUSTOMER_RFQ JSON."""
+    if doc.document_type != DocumentType.CUSTOMER_RFQ or not isinstance(doc.extracted_json, dict):
+        return []
+    raw_items = doc.extracted_json.get("items")
+    if not isinstance(raw_items, list):
+        return []
+    seen_norm: set[str] = set()
+    candidates: list[tuple[str, str]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        raw_part = item.get("extracted_part_number")
+        if not isinstance(raw_part, str):
+            continue
+        cleaned = raw_part.strip()
+        if not cleaned:
+            continue
+        norm = cleaned.upper()
+        if norm not in seen_norm:
+            seen_norm.add(norm)
+            candidates.append((cleaned, norm))
+    return candidates
+
+
+def _lookup_known_part_numbers(db: Session, normalized_parts: set[str]) -> set[str]:
+    """Batch-check which normalized part numbers exist in products_cache."""
+    if not normalized_parts:
+        return set()
+    rows = db.execute(
+        select(func.upper(func.trim(ProductCache.part_number))).where(
+            func.upper(func.trim(ProductCache.part_number)).in_(normalized_parts)
+        )
+    ).scalars()
+    return {str(part) for part in rows if part}
+
+
+def _compute_unmatched_part_numbers(
+    db: Session,
+    doc: Document,
+    *,
+    known_part_numbers: set[str] | None = None,
+) -> list[str]:
+    """Return CUSTOMER_RFQ extracted part numbers that do not exactly match products_cache."""
+    candidates = _extract_rfq_candidate_part_numbers(doc)
+    if not candidates:
+        return []
+    known = (
+        known_part_numbers
+        if known_part_numbers is not None
+        else _lookup_known_part_numbers(db, {norm for _, norm in candidates})
+    )
+    return [display for display, norm in candidates if norm not in known]
+
+
+def _to_upload_response(
+    doc: Document,
+    case_no: str | None,
+    *,
+    unmatched_part_numbers: list[str] | None = None,
+) -> DocumentUploadResponse:
     return DocumentUploadResponse(
         document_id=doc.id,
         file_name=doc.original_filename,
@@ -182,12 +243,18 @@ def _to_upload_response(doc: Document, case_no: str | None) -> DocumentUploadRes
         extracted_data=doc.extracted_json,
         uncertain_fields=list(doc.uncertain_fields or []),
         missing_fields=list(doc.missing_fields or []),
+        unmatched_part_numbers=list(unmatched_part_numbers or []),
         injection_warning=doc.injection_warning,
         created_at=doc.created_at,
     )
 
 
-def _to_list_item(doc: Document, case_no: str | None) -> DocumentListItem:
+def _to_list_item(
+    doc: Document,
+    case_no: str | None,
+    *,
+    unmatched_part_numbers: list[str] | None = None,
+) -> DocumentListItem:
     return DocumentListItem(
         document_id=doc.id,
         file_name=doc.original_filename,
@@ -202,6 +269,7 @@ def _to_list_item(doc: Document, case_no: str | None) -> DocumentListItem:
         extracted_data=doc.extracted_json,
         uncertain_fields=list(doc.uncertain_fields or []),
         missing_fields=list(doc.missing_fields or []),
+        unmatched_part_numbers=list(unmatched_part_numbers or []),
         injection_warning=doc.injection_warning,
         created_at=doc.created_at,
         mime_type=doc.mime_type,
@@ -212,7 +280,12 @@ def _to_list_item(doc: Document, case_no: str | None) -> DocumentListItem:
     )
 
 
-def _to_detail_response(doc: Document, case_no: str | None) -> DocumentDetailResponse:
+def _to_detail_response(
+    doc: Document,
+    case_no: str | None,
+    *,
+    unmatched_part_numbers: list[str] | None = None,
+) -> DocumentDetailResponse:
     return DocumentDetailResponse(
         document_id=doc.id,
         file_name=doc.original_filename,
@@ -227,6 +300,7 @@ def _to_detail_response(doc: Document, case_no: str | None) -> DocumentDetailRes
         extracted_data=doc.extracted_json,
         uncertain_fields=list(doc.uncertain_fields or []),
         missing_fields=list(doc.missing_fields or []),
+        unmatched_part_numbers=list(unmatched_part_numbers or []),
         injection_warning=doc.injection_warning,
         created_at=doc.created_at,
         mime_type=doc.mime_type,
@@ -239,71 +313,116 @@ def _to_detail_response(doc: Document, case_no: str | None) -> DocumentDetailRes
     )
 
 
+def _register_supplier_entry(
+    entry: Any,
+    by_id: dict[int, tuple[int, str | None, str]],
+    by_code: dict[str, tuple[int, str | None, str]],
+    by_name: dict[str, tuple[int, str | None, str]],
+) -> None:
+    """Index a verified ERP/cache supplier dictionary by ID, code, and name."""
+    if not isinstance(entry, dict) or entry.get("is_active", True) is False:
+        return
+
+    raw_id = entry.get("erp_supplier_id")
+    if raw_id is None:
+        raw_id = entry.get("id")
+    if not isinstance(raw_id, int) or isinstance(raw_id, bool) or raw_id <= 0:
+        return
+
+    raw_code = entry.get("erp_supplier_code") or entry.get("supplier_code")
+    code = str(raw_code).strip() if raw_code else None
+    raw_name = entry.get("supplier_name")
+    name = str(raw_name).strip() if raw_name else ""
+
+    record = (raw_id, code, name)
+    by_id.setdefault(raw_id, record)
+    if code:
+        by_code.setdefault(code.upper(), record)
+    if name:
+        by_name.setdefault(name.lower(), record)
+
+
 def _resolve_supplier_identity(
     db: Session,
     *,
     requested_code: str | None,
     confirmed: SupplierQuoteConfirmedData,
+    erp_client: ErpClient | None = None,
 ) -> tuple[int, str | None, str]:
-    """Resolve (erp_supplier_id, erp_supplier_code, supplier_name) using cache or fallback."""
-    effective_code = (requested_code or confirmed.erp_supplier_code or "").strip() or None
+    """Strictly resolve and verify supplier against products_cache.suppliers_json and Mock ERP."""
+    req_code = (requested_code or "").strip() or None
+    conf_code = (confirmed.erp_supplier_code or "").strip() or None
+    if req_code is not None and conf_code is not None and req_code.upper() != conf_code.upper():
+        raise ValidationError(
+            f"Conflicting supplier codes provided ('{req_code}' vs '{conf_code}').",
+            code="SUPPLIER_NOT_FOUND",
+            status_code=422,
+            details={
+                "requested_code": req_code,
+                "confirmed_code": conf_code,
+            },
+        )
+
+    effective_code = req_code or conf_code
     effective_name = confirmed.supplier_name.strip()
     effective_id = confirmed.erp_supplier_id
 
-    products = list(db.execute(select(ProductCache)).scalars())
-    for product in products:
+    by_id: dict[int, tuple[int, str | None, str]] = {}
+    by_code: dict[str, tuple[int, str | None, str]] = {}
+    by_name: dict[str, tuple[int, str | None, str]] = {}
+
+    for product in db.execute(select(ProductCache)).scalars():
         entries = product.suppliers_json or []
         if not isinstance(entries, list):
             continue
         for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            entry_id = entry.get("erp_supplier_id")
-            entry_code = str(entry.get("erp_supplier_code") or "").strip() or None
-            entry_name = str(entry.get("supplier_name") or "").strip() or None
+            _register_supplier_entry(entry, by_id, by_code, by_name)
 
-            code_match = (
-                effective_code is not None
-                and entry_code is not None
-                and effective_code.upper() == entry_code.upper()
+    def _match_registry() -> tuple[int, str | None, str] | None:
+        if effective_id is not None and effective_code is not None:
+            id_hit = by_id.get(effective_id)
+            code_hit = by_code.get(effective_code.upper())
+            if id_hit is not None and code_hit is not None and id_hit[0] == code_hit[0]:
+                return id_hit
+            return None
+        if effective_id is not None:
+            return by_id.get(effective_id)
+        if effective_code is not None:
+            return by_code.get(effective_code.upper())
+        return by_name.get(effective_name.lower())
+
+    matched = _match_registry()
+
+    if matched is None and erp_client is not None:
+        try:
+            erp_payload = erp_client.get_suppliers()
+        except AppError as exc:
+            logger.warning(
+                "Mock ERP supplier lookup unavailable (%s); relying on cached suppliers.",
+                exc.code,
             )
-            name_match = (
-                entry_name is not None and effective_name.lower() == entry_name.lower()
-            )
-            id_match = (
-                effective_id is not None
-                and isinstance(entry_id, int)
-                and effective_id == entry_id
-            )
-            if code_match or id_match or name_match:
-                resolved_id = (
-                    int(entry_id)
-                    if isinstance(entry_id, int) and entry_id > 0
-                    else (effective_id or 1)
-                )
-                return (
-                    resolved_id,
-                    entry_code or effective_code,
-                    effective_name or entry_name or "Unknown Supplier",
-                )
+            erp_payload = None
+        if isinstance(erp_payload, dict):
+            raw_items = erp_payload.get("items")
+            if isinstance(raw_items, list):
+                for entry in raw_items:
+                    _register_supplier_entry(entry, by_id, by_code, by_name)
+            matched = _match_registry()
 
-    if effective_id is not None:
-        return effective_id, effective_code, effective_name
+    if matched is None:
+        raise ValidationError(
+            "Supplier could not be verified against registered ERP suppliers.",
+            code="SUPPLIER_NOT_FOUND",
+            status_code=422,
+            details={
+                "erp_supplier_id": effective_id,
+                "erp_supplier_code": effective_code,
+                "supplier_name": effective_name,
+            },
+        )
 
-    if effective_code:
-        digit_match = _TRAILING_DIGITS_RE.search(effective_code)
-        if digit_match:
-            parsed_num = int(digit_match.group(1))
-            if parsed_num > 0:
-                return parsed_num, effective_code, effective_name
-
-    # Deterministic positive fallback ID when Mock ERP supplier cache has not been synced yet
-    digest_int = int(
-        hashlib.sha256((effective_code or effective_name).upper().encode("utf-8")).hexdigest()[:8],
-        16,
-    )
-    fallback_id = (digest_int % 900_000) + 100_000
-    return fallback_id, effective_code, effective_name
+    resolved_id, resolved_code, resolved_name = matched
+    return resolved_id, resolved_code or effective_code, resolved_name or effective_name
 
 
 def _create_case_from_extracted_rfq(
@@ -506,7 +625,8 @@ async def upload_document(
 
         db.commit()
         db.refresh(doc)
-        return _to_upload_response(doc, case_no)
+        unmatched = _compute_unmatched_part_numbers(db, doc)
+        return _to_upload_response(doc, case_no, unmatched_part_numbers=unmatched)
     except IntegrityError as exc:
         db.rollback()
         saved.storage_path.unlink(missing_ok=True)
@@ -565,9 +685,22 @@ def list_documents(
 
     case_ids = {doc.case_id for doc in docs if doc.case_id is not None}
     case_no_map = _resolve_case_no_map(db, case_ids)
+    all_candidate_parts = {
+        norm for doc in docs for _, norm in _extract_rfq_candidate_part_numbers(doc)
+    }
+    known_parts = _lookup_known_part_numbers(db, all_candidate_parts)
 
     return DocumentListResponse(
-        items=[_to_list_item(doc, case_no_map.get(doc.case_id or -1)) for doc in docs],
+        items=[
+            _to_list_item(
+                doc,
+                case_no_map.get(doc.case_id or -1),
+                unmatched_part_numbers=_compute_unmatched_part_numbers(
+                    db, doc, known_part_numbers=known_parts
+                ),
+            )
+            for doc in docs
+        ],
         total=total,
         page=page,
         page_size=page_size,
@@ -593,7 +726,8 @@ def get_document(
         if doc.case_id is not None
         else None
     )
-    return _to_detail_response(doc, case_no)
+    unmatched = _compute_unmatched_part_numbers(db, doc)
+    return _to_detail_response(doc, case_no, unmatched_part_numbers=unmatched)
 
 
 @router.post("/{document_id}/analyze", response_model=DocumentDetailResponse)
@@ -665,7 +799,8 @@ def reanalyze_document(
         if doc.case_id is not None
         else None
     )
-    return _to_detail_response(doc, case_no)
+    unmatched = _compute_unmatched_part_numbers(db, doc)
+    return _to_detail_response(doc, case_no, unmatched_part_numbers=unmatched)
 
 
 def _format_pydantic_errors(exc: PydanticValidationError) -> list[dict[str, Any]]:
@@ -685,6 +820,7 @@ def review_document(
     payload: DocumentReviewRequest,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    erp_client: ErpClient = Depends(get_erp_client),
 ) -> DocumentReviewResponse:
     """Human review confirmation updating extracted_json and syncing RFQ case or supplier quote."""
     doc = db.execute(select(Document).where(Document.id == document_id)).scalar_one_or_none()
@@ -882,6 +1018,7 @@ def review_document(
         db,
         requested_code=payload.erp_supplier_code,
         confirmed=confirmed_sq,
+        erp_client=erp_client,
     )
 
     supplier_quote = db.execute(
@@ -930,30 +1067,44 @@ def review_document(
         if sq_item.case_item_id is not None:
             target_ci = case_item_by_id.get(sq_item.case_item_id)
             if target_ci is None:
-                raise AppError(
+                raise ValidationError(
                     f"case_item_id {sq_item.case_item_id} does not belong to "
                     f"case {linked_case.case_no}.",
                     code="VALIDATION_ERROR",
                     status_code=422,
                     details={"case_item_id": sq_item.case_item_id, "case_id": linked_case.id},
                 )
-        if target_ci is None and sq_item.extracted_part_number:
-            target_ci = case_item_by_part.get(sq_item.extracted_part_number.strip().upper())
-        if target_ci is None:
-            target_ci = case_item_by_line.get(sq_item.line_no)
-        if target_ci is None:
-            raise AppError(
-                f"Supplier quote item line {sq_item.line_no} could not be matched to any "
-                f"RFQ item in case {linked_case.case_no}.",
-                code="VALIDATION_ERROR",
-                status_code=422,
-                details={
-                    "line_no": sq_item.line_no,
-                    "extracted_part_number": sq_item.extracted_part_number,
-                },
-            )
+        else:
+            part_no_clean = (sq_item.extracted_part_number or "").strip()
+            if part_no_clean:
+                target_ci = case_item_by_part.get(part_no_clean.upper())
+                if target_ci is None:
+                    raise ValidationError(
+                        f"Supplier quote item line {sq_item.line_no} part number "
+                        f"'{part_no_clean}' does not match any RFQ item in case "
+                        f"{linked_case.case_no}.",
+                        code="PART_NUMBER_MISMATCH",
+                        status_code=422,
+                        details={
+                            "line_no": sq_item.line_no,
+                            "extracted_part_number": sq_item.extracted_part_number,
+                        },
+                    )
+            else:
+                target_ci = case_item_by_line.get(sq_item.line_no)
+                if target_ci is None:
+                    raise ValidationError(
+                        f"Supplier quote item line {sq_item.line_no} could not be matched to any "
+                        f"RFQ item in case {linked_case.case_no}.",
+                        code="PART_NUMBER_MISMATCH",
+                        status_code=422,
+                        details={
+                            "line_no": sq_item.line_no,
+                            "extracted_part_number": sq_item.extracted_part_number,
+                        },
+                    )
         if target_ci.id in matched_case_item_ids:
-            raise AppError(
+            raise ValidationError(
                 f"Multiple supplier quote items mapped to RFQ case item {target_ci.id}.",
                 code="VALIDATION_ERROR",
                 status_code=422,

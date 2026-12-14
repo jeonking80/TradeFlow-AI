@@ -384,6 +384,16 @@ export function OcrReviewModal({
   const missingFields = Array.isArray(detail?.missing_fields)
     ? detail.missing_fields
     : [];
+  const unmatchedPartNumbers =
+    detail?.document_type === "CUSTOMER_RFQ" &&
+    Array.isArray(detail.unmatched_part_numbers)
+      ? detail.unmatched_part_numbers
+          .map((pn) => (typeof pn === "string" ? pn.trim() : ""))
+          .filter((pn) => pn.length > 0)
+      : [];
+  const unmatchedPartNumberSet = new Set(
+    unmatchedPartNumbers.map((pn) => pn.toUpperCase()),
+  );
   const confidenceNum = parseConfidence(detail?.ocr_confidence);
   const isConfidenceWarning =
     typeof detail?.is_uncertain === "boolean"
@@ -411,6 +421,7 @@ export function OcrReviewModal({
   function cellInputClass(
     rowIndex: number,
     fieldNames: string[],
+    highlightWarning = false,
   ): {
     className: string;
     uncertain: UncertainField | undefined;
@@ -428,9 +439,10 @@ export function OcrReviewModal({
       );
     }
     const match = findUncertainMatch(uncertainFields, candidates);
+    const isHighlighted = Boolean(match) || highlightWarning;
     return {
       className: `w-full rounded border px-2 py-1 text-xs text-slate-900 focus:outline-none focus:ring-1 ${
-        match
+        isHighlighted
           ? "bg-amber-50 border-amber-400 focus:border-amber-500 focus:ring-amber-200"
           : "border-slate-200 bg-white focus:border-sky-500 focus:ring-sky-100"
       }`,
@@ -1237,6 +1249,26 @@ export function OcrReviewModal({
                       </div>
                     )}
 
+                    {/* Unmatched Part Numbers Banner */}
+                    {unmatchedPartNumbers.length > 0 && (
+                      <div className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                        <div className="flex-1 leading-relaxed">
+                          <span className="font-bold">
+                            DB 미등록/불일치 품번:{" "}
+                            <span className="font-mono">
+                              {unmatchedPartNumbers.join(", ")}
+                            </span>
+                          </span>
+                          <span className="text-amber-800">
+                            {" "}
+                            — 검토 후 확정하거나 AI Agent에서 유사 품목 후보를
+                            선택하세요.
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
                     {/* RFQ Items Table */}
                     <div className="space-y-2">
                       <div className="flex items-center justify-between">
@@ -1258,7 +1290,7 @@ export function OcrReviewModal({
                           <thead className="bg-slate-50 text-[11px] font-semibold text-slate-600">
                             <tr>
                               <th className="w-10 px-2 py-2 text-center">#</th>
-                              <th className="w-32 px-2 py-2 text-left">
+                              <th className="w-44 px-2 py-2 text-left">
                                 품목번호
                               </th>
                               <th className="px-2 py-2 text-left">품명 / 설명</th>
@@ -1280,10 +1312,16 @@ export function OcrReviewModal({
                               </tr>
                             ) : (
                               rfqForm.items.map((row, idx) => {
-                                const partCell = cellInputClass(idx, [
-                                  "extracted_part_number",
-                                  "part_number",
-                                ]);
+                                const normalizedPartNo =
+                                  row.extracted_part_number.trim().toUpperCase();
+                                const isUnmatchedPart =
+                                  normalizedPartNo.length > 0 &&
+                                  unmatchedPartNumberSet.has(normalizedPartNo);
+                                const partCell = cellInputClass(
+                                  idx,
+                                  ["extracted_part_number", "part_number"],
+                                  isUnmatchedPart,
+                                );
                                 const descCell = cellInputClass(idx, [
                                   "raw_description",
                                   "description",
@@ -1297,27 +1335,42 @@ export function OcrReviewModal({
                                       {idx + 1}
                                     </td>
                                     <td className="px-2 py-1.5">
-                                      <input
-                                        type="text"
-                                        value={row.extracted_part_number}
-                                        onChange={(e) =>
-                                          setRfqForm((prev) => ({
-                                            ...prev,
-                                            items: prev.items.map((it, i) =>
-                                              i === idx
-                                                ? {
-                                                    ...it,
-                                                    extracted_part_number:
-                                                      e.target.value,
-                                                  }
-                                                : it,
-                                            ),
-                                          }))
-                                        }
-                                        title={partCell.uncertain?.reason}
-                                        placeholder="HP-200"
-                                        className={`${partCell.className} font-mono`}
-                                      />
+                                      <div className="flex items-center gap-1.5">
+                                        <input
+                                          type="text"
+                                          value={row.extracted_part_number}
+                                          onChange={(e) =>
+                                            setRfqForm((prev) => ({
+                                              ...prev,
+                                              items: prev.items.map((it, i) =>
+                                                i === idx
+                                                  ? {
+                                                      ...it,
+                                                      extracted_part_number:
+                                                        e.target.value,
+                                                    }
+                                                  : it,
+                                              ),
+                                            }))
+                                          }
+                                          title={
+                                            partCell.uncertain?.reason ||
+                                            (isUnmatchedPart
+                                              ? "DB 미등록/불일치 품번 — 검토 후 확정하거나 AI Agent에서 유사 품목 후보를 선택하세요."
+                                              : undefined)
+                                          }
+                                          placeholder="HP-200"
+                                          className={`${partCell.className} min-w-0 flex-1 font-mono`}
+                                        />
+                                        {isUnmatchedPart && (
+                                          <span
+                                            className="shrink-0 rounded border border-amber-300 bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800"
+                                            title="DB 미등록/불일치 품번"
+                                          >
+                                            미매칭
+                                          </span>
+                                        )}
+                                      </div>
                                     </td>
                                     <td className="px-2 py-1.5">
                                       <input

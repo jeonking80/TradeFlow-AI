@@ -65,6 +65,12 @@ backend/.venv/bin/python scripts/reset_demo.py
 
 ---
 
+## API & Document Extraction Notes
+
+- `POST /api/v1/documents/upload`는 업로드 시점에 OCR 및 도구 비활성화(Tool-Disabled) Gemini 구조화 추출을 수행합니다. 업스트림 Gemini LLM 서비스 장애 또는 호출 실패 시 `503 LLM_UPSTREAM_ERROR`를 반환하며(`GEMINI_API_KEY` 미설정 시 `503 LLM_UNAVAILABLE`), 문서는 저장되지 않습니다.
+
+---
+
 ## Documentation
 
 - [00. 프로젝트 기획서 (`docs/00_proposal.md`)](docs/00_proposal.md)

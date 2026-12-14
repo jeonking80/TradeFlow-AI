@@ -13,23 +13,30 @@ from __future__ import annotations
 
 import os
 from collections.abc import Generator
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import get_settings
+from app.core.errors import ConflictError, ForbiddenError, InvalidStateTransitionError
 from app.core.security import create_access_token
+from app.core.state_machine import validate_case_transition
 from app.db import get_db
 from app.main import create_app
-from app.models.cases import RfqCase
-from app.models.enums import UserRole
+from app.models.agent import PendingClarification
+from app.models.cases import RfqCase, RfqCaseItem
+from app.models.enums import CaseStatus, UserRole
 from app.models.master import ProductCache, User
 from app.models.procurement import SupplierQuote, SupplierQuoteItem
+from app.models.trade_docs import PurchaseOrder, Quotation
+from app.services.erp_client import ErpClient, get_erp_client
 from app.services.extraction_service import (
     CustomerRfqExtracted,
     CustomerRfqItemExtracted,
@@ -245,19 +252,11 @@ def pg_step4_client(
     truncate_and_reseed(SessionFactory, db_url=TEST_PG_URL)
 
     with SessionFactory() as db:
-        # Populate supplier cache on HP-200 so SUP-001 resolves to erp_supplier_id=1
+        # Verify seed_database already populated suppliers_json (SUP-001/002 on HP-200; MP-900=[])
         hp200 = db.query(ProductCache).filter(ProductCache.part_number == "HP-200").one()
-        hp200.suppliers_json = [
-            {
-                "erp_supplier_id": 1,
-                "erp_supplier_code": "SUP-001",
-                "supplier_name": "Demo Parts Supplier",
-                "lead_time_days": 21,
-                "last_purchase_price": "200.00",
-            }
-        ]
-        db.add(hp200)
-        db.commit()
+        mp900 = db.query(ProductCache).filter(ProductCache.part_number == "MP-900").one()
+        assert {s["erp_supplier_code"] for s in hp200.suppliers_json} == {"SUP-001", "SUP-002"}
+        assert mp900.suppliers_json == []
 
         staff = db.query(User).filter(User.email == "staff@tradeflow.local").one()
         staff_token, _ = create_access_token(
@@ -275,10 +274,22 @@ def pg_step4_client(
         finally:
             db.close()
 
+    def _offline_erp() -> ErpClient:
+        def _fail(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("Mock ERP offline in PG test", request=request)
+
+        return ErpClient(
+            base_url="http://mock-erp.offline:8001",
+            api_key="pg-test-key",
+            timeout=1.0,
+            transport=httpx.MockTransport(_fail),
+        )
+
     app.dependency_overrides[get_db] = _override_db
     app.dependency_overrides[get_extraction_service] = lambda: DocumentExtractionService(
         _PgFakeExtractor()
     )
+    app.dependency_overrides[get_erp_client] = _offline_erp
 
     try:
         with TestClient(app) as tc:
@@ -340,12 +351,13 @@ def test_postgres_documents_upload_seq_case_no_dedup_review_and_dev_db_untouched
     b2 = r2.json()
     assert b2["case_no"].endswith("-002")
     assert b2["extracted_data"]["requires_manual_surcharge"] is True
+    assert b2["unmatched_part_numbers"] == ["HP200A"]
 
     with session_factory() as db:
         case2 = db.query(RfqCase).filter(RfqCase.id == b2["case_id"]).one()
         assert case2.requires_manual_surcharge is True
 
-    # 4) Upload SUPPLIER_QUOTE linked to case1 and confirm via review with origin mismatch
+    # 4) Upload SUPPLIER_QUOTE linked to case1
     sq_bytes = (SAMPLE_QUOTES / "SQ-SUP001-DemoParts.pdf").read_bytes()
     sq_up = tc.post(
         "/api/v1/documents/upload",
@@ -360,6 +372,57 @@ def test_postgres_documents_upload_seq_case_no_dedup_review_and_dev_db_untouched
     assert sq_up.status_code == 201, sq_up.text
     sq_doc_id = sq_up.json()["document_id"]
 
+    # 4a) Unregistered supplier SUP-999 -> 422 SUPPLIER_NOT_FOUND
+    bad_sup = tc.patch(
+        f"/api/v1/documents/{sq_doc_id}/review",
+        headers=headers,
+        json={
+            "erp_supplier_code": "SUP-999",
+            "confirmed_data": {
+                "supplier_name": "Unregistered Vendor",
+                "erp_supplier_code": "SUP-999",
+                "currency": "USD",
+                "items": [
+                    {
+                        "line_no": 1,
+                        "extracted_part_number": "HP-200",
+                        "raw_description": "Hydraulic Pump HP-200",
+                        "quantity": 10,
+                        "unit_price": "200.00",
+                    }
+                ],
+            },
+        },
+    )
+    assert bad_sup.status_code == 422
+    assert bad_sup.json()["code"] == "SUPPLIER_NOT_FOUND"
+
+    # 4b) Mismatched part number ZZ-999 -> 422 PART_NUMBER_MISMATCH (no line_no fallback)
+    bad_part = tc.patch(
+        f"/api/v1/documents/{sq_doc_id}/review",
+        headers=headers,
+        json={
+            "erp_supplier_code": "SUP-001",
+            "confirmed_data": {
+                "supplier_name": "Demo Parts Supplier",
+                "erp_supplier_code": "SUP-001",
+                "currency": "USD",
+                "items": [
+                    {
+                        "line_no": 1,
+                        "extracted_part_number": "ZZ-999",
+                        "raw_description": "Unknown Part ZZ-999",
+                        "quantity": 10,
+                        "unit_price": "200.00",
+                    }
+                ],
+            },
+        },
+    )
+    assert bad_part.status_code == 422
+    assert bad_part.json()["code"] == "PART_NUMBER_MISMATCH"
+
+    # 4c) Valid SUP-001 confirmation with origin mismatch persists cleanly
     sq_rev = tc.patch(
         f"/api/v1/documents/{sq_doc_id}/review",
         headers=headers,
@@ -410,6 +473,119 @@ def test_postgres_documents_upload_seq_case_no_dedup_review_and_dev_db_untouched
         assert by_origin["Germany"].origin_mismatch_flag is True
         assert by_origin["Republic of Korea"].origin_mismatch_flag is False
 
-    # 5) Verify development `tradeflow` DB was completely untouched
+    # 5) Verify DB-backed validate_case_transition against real PostgreSQL tables
+    with session_factory() as db:
+        staff = db.query(User).filter(User.email == "staff@tradeflow.local").one()
+        pg_case = RfqCase(
+            case_no="CASE-2026-PG99",
+            status=CaseStatus.RECEIVED,
+            incoterms="CIF Rotterdam",
+            requires_manual_surcharge=True,
+            surcharge_confirmed=False,
+        )
+        db.add(pg_case)
+        db.flush()
+        db.add(
+            RfqCaseItem(
+                case_id=pg_case.id,
+                line_no=1,
+                raw_product_name="Shaft Seal Gasket SG-300",
+                raw_part_number="SG-300",
+                quantity=5,
+                fulfillment_source="INVENTORY",
+            )
+        )
+        clar = PendingClarification(
+            case_id=pg_case.id,
+            clarification_type="OCR_UNCERTAIN",
+            question_text="Confirm quantity",
+            status="PENDING",
+        )
+        db.add(clar)
+        db.commit()
+
+        # Open clarification -> 409
+        with pytest.raises(InvalidStateTransitionError):
+            validate_case_transition(db, pg_case, CaseStatus.QUOTATION_PENDING_APPROVAL)
+
+        clar.status = "RESOLVED"
+        db.add(clar)
+        db.commit()
+        assert (
+            validate_case_transition(db, pg_case, CaseStatus.QUOTATION_PENDING_APPROVAL)
+            == CaseStatus.QUOTATION_PENDING_APPROVAL
+        )
+
+        # Low-margin + unconfirmed CIF quotation
+        pg_case.status = CaseStatus.QUOTATION_PENDING_APPROVAL
+        quo = Quotation(
+            quotation_no="QUO-2026-PG99",
+            case_id=pg_case.id,
+            version=1,
+            status="PENDING_APPROVAL",
+            currency="USD",
+            incoterms="CIF Rotterdam",
+            port_of_loading="Busan, Republic of Korea",
+            valid_until=date(2027, 1, 31),
+            applied_markup_rate=Decimal("10.00"),
+            total_cost=Decimal("500.00"),
+            total_sell=Decimal("550.00"),
+            surcharge_amount=Decimal("0.00"),
+            grand_total=Decimal("550.00"),
+            gross_profit=Decimal("50.00"),
+            gross_margin_rate=Decimal("9.09"),
+            min_gross_margin_threshold=Decimal("15.00"),
+            is_below_min_margin=True,
+            requires_manual_surcharge=True,
+            surcharge_confirmed=False,
+        )
+        db.add_all([pg_case, quo])
+        db.commit()
+
+        with pytest.raises(ConflictError) as pg_cif:
+            validate_case_transition(db, pg_case, CaseStatus.APPROVED, actor_role=UserRole.MANAGER)
+        assert pg_cif.value.code == "SURCHARGE_NOT_CONFIRMED"
+
+        pg_case.surcharge_confirmed = True
+        quo.surcharge_confirmed = True
+        db.add_all([pg_case, quo])
+        db.commit()
+
+        with pytest.raises(ForbiddenError) as pg_low_margin:
+            validate_case_transition(db, pg_case, CaseStatus.APPROVED, actor_role=UserRole.STAFF)
+        assert pg_low_margin.value.code == "MANAGER_APPROVAL_REQUIRED"
+
+        assert (
+            validate_case_transition(db, pg_case, CaseStatus.APPROVED, actor_role=UserRole.MANAGER)
+            == CaseStatus.APPROVED
+        )
+
+        # ORDERED + ERP_SYNCED PO -> STAFF 403, MANAGER OK
+        pg_case.status = CaseStatus.ORDERED
+        po = PurchaseOrder(
+            po_no="PO-2026-PG99",
+            case_id=pg_case.id,
+            quotation_id=quo.id,
+            erp_supplier_id=1,
+            erp_supplier_code="SUP-001",
+            supplier_name="Demo Parts Supplier",
+            currency="USD",
+            total_amount=Decimal("500.00"),
+            status="ERP_SYNCED",
+            created_by=staff.id,
+        )
+        db.add_all([pg_case, po])
+        db.commit()
+
+        with pytest.raises(ForbiddenError) as pg_po_err:
+            validate_case_transition(db, pg_case, CaseStatus.CANCELLED, actor_role=UserRole.STAFF)
+        assert pg_po_err.value.code == "MANAGER_APPROVAL_REQUIRED"
+
+        assert (
+            validate_case_transition(db, pg_case, CaseStatus.CANCELLED, actor_role=UserRole.MANAGER)
+            == CaseStatus.CANCELLED
+        )
+
+    # 6) Verify development `tradeflow` DB was completely untouched
     dev_after = _snapshot_dev_db()
     assert dev_after == dev_before

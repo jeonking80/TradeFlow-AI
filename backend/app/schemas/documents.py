@@ -38,6 +38,7 @@ class DocumentUploadResponse(BaseModel):
     extracted_data: dict[str, Any] | None = None
     uncertain_fields: list[dict[str, Any]] = Field(default_factory=list)
     missing_fields: list[str] = Field(default_factory=list)
+    unmatched_part_numbers: list[str] = Field(default_factory=list)
     injection_warning: bool
     created_at: datetime
 

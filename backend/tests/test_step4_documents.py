@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pymupdf
 import pytest
 from fastapi.testclient import TestClient
@@ -28,6 +29,7 @@ from app.main import create_app
 from app.models.cases import Document, RfqCase, RfqCaseItem
 from app.models.enums import CaseStatus
 from app.models.procurement import SupplierQuote, SupplierQuoteItem
+from app.services.erp_client import ErpClient, get_erp_client
 from app.services.extraction_service import (
     CustomerRfqExtracted,
     CustomerRfqItemExtracted,
@@ -222,6 +224,18 @@ class FakeStructuredExtractor:
         )
 
 
+def _offline_erp_client() -> ErpClient:
+    def _fail(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("Mock ERP offline in unit test", request=request)
+
+    return ErpClient(
+        base_url="http://mock-erp.offline:8001",
+        api_key="test-key",
+        timeout=1.0,
+        transport=httpx.MockTransport(_fail),
+    )
+
+
 @pytest.fixture()
 def doc_client(
     db_session: Session,
@@ -243,6 +257,7 @@ def doc_client(
     app.dependency_overrides[get_extraction_service] = lambda: DocumentExtractionService(
         fake_extractor
     )
+    app.dependency_overrides[get_erp_client] = _offline_erp_client
 
     try:
         with TestClient(app) as tc:
@@ -301,9 +316,10 @@ def test_gemini_structured_extractor_disables_tools_and_sandboxes_input() -> Non
     assert isinstance(cfg.response_schema, dict)
     assert "additionalProperties" not in json.dumps(cfg.response_schema)
     assert "additional_properties" not in json.dumps(cfg.response_schema)
-    assert cfg.temperature == 0.0
+    # Gemini 3.5+ recommendation: omit temperature from GenerateContentConfig
+    assert cfg.temperature is None
 
-    # Verify real google-genai mldev wire serialization emits ZERO additionalProperties for both
+    # Verify real google-genai mldev wire serialization emits ZERO additionalProperties/temperature
     wire_client = genai.Client(api_key="dummy-wire-check")
     for schema_cls in (CustomerRfqExtracted, SupplierQuoteExtracted):
         wire_cfg = captured["config"].model_copy(
@@ -321,6 +337,7 @@ def test_gemini_structured_extractor_disables_tools_and_sandboxes_input() -> Non
         assert "additional_properties" not in wire_json
         assert '"default"' not in wire_json
         assert '"anyOf"' not in wire_json
+        assert '"temperature"' not in wire_json
 
     # Embedded closing tag MUST be escaped inside <untrusted_document_data> wrapper
     prompt_text: str = captured["contents"]
@@ -363,6 +380,33 @@ def test_gemini_extractor_rejects_extra_fields_and_missing_api_key() -> None:
         extractor.extract_customer_rfq("Sample RFQ text")
     assert exc_info.value.status_code == 503
     assert exc_info.value.code == "LLM_UNAVAILABLE"
+
+
+def test_gemini_upstream_exception_hides_raw_error_details_from_client(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Raw upstream SDK exception text must NEVER be leaked into client-facing API message."""
+
+    class ExplodingModels:
+        def generate_content(self, **_kwargs: Any) -> Any:
+            raise RuntimeError("INTERNAL_UPSTREAM_HOST_10.0.0.42_QUOTA_SECRET_TRACE")
+
+    extractor = GeminiStructuredExtractor(
+        api_key="dummy-unused",
+        client=SimpleNamespace(models=ExplodingModels()),
+    )
+    with caplog.at_level("WARNING"), pytest.raises(LlmUnavailableError) as exc_info:
+        extractor.extract_customer_rfq("Sample RFQ")
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.code == "LLM_UPSTREAM_ERROR"
+    assert (
+        exc_info.value.message
+        == "Structured document extraction failed due to an upstream LLM service error."
+    )
+    assert "INTERNAL_UPSTREAM_HOST" not in exc_info.value.message
+    assert "SECRET_TRACE" not in exc_info.value.message
+    assert "INTERNAL_UPSTREAM_HOST_10.0.0.42_QUOTA_SECRET_TRACE" in caplog.text
 
 
 def test_prompt_injection_detector_en_and_ko() -> None:
@@ -920,8 +964,19 @@ def test_review_preserves_cif_incoterms_and_surcharge_invariant_when_omitted(
         data={"document_type": "CUSTOMER_RFQ", "auto_create_case": "true"},
     )
     assert up.status_code == 201
-    doc_id = up.json()["document_id"]
-    case_id = up.json()["case_id"]
+    up_body = up.json()
+    assert up_body["unmatched_part_numbers"] == ["HP200A"]
+    doc_id = up_body["document_id"]
+    case_id = up_body["case_id"]
+
+    # Detail and list endpoints also expose unmatched_part_numbers for OcrReviewModal
+    detail_before = tc.get(f"/api/v1/documents/{doc_id}", headers=headers)
+    assert detail_before.status_code == 200
+    assert detail_before.json()["unmatched_part_numbers"] == ["HP200A"]
+
+    list_before = tc.get(f"/api/v1/documents?case_id={case_id}", headers=headers)
+    assert list_before.status_code == 200
+    assert list_before.json()["items"][0]["unmatched_part_numbers"] == ["HP200A"]
 
     # Confirm review WITHOUT passing incoterms -> must keep CIF Rotterdam & surcharge=True
     rev = tc.patch(
@@ -946,6 +1001,11 @@ def test_review_preserves_cif_incoterms_and_surcharge_invariant_when_omitted(
     )
     assert rev.status_code == 200, rev.text
 
+    # After correcting HP200A -> HP-200, unmatched_part_numbers clears to []
+    detail_after = tc.get(f"/api/v1/documents/{doc_id}", headers=headers)
+    assert detail_after.status_code == 200
+    assert detail_after.json()["unmatched_part_numbers"] == []
+
     db_session.expire_all()
     case = db_session.query(RfqCase).filter(RfqCase.id == case_id).one()
     doc = db_session.query(Document).filter(Document.id == doc_id).one()
@@ -954,4 +1014,262 @@ def test_review_preserves_cif_incoterms_and_surcharge_invariant_when_omitted(
     assert doc.extracted_json is not None
     assert doc.extracted_json["incoterms"] == "CIF Rotterdam"
     assert doc.extracted_json["requires_manual_surcharge"] is True
+
+
+def test_supplier_quote_review_verifies_supplier_strictly_and_blocks_part_mismatch(
+    doc_client: tuple[TestClient, FakeStructuredExtractor],
+    db_session: Session,
+    staff_token: str,
+) -> None:
+    """Verify 422 SUPPLIER_NOT_FOUND, 422 PART_NUMBER_MISMATCH, and blank-part line_no fallback."""
+    tc, _ = doc_client
+    headers = {"Authorization": f"Bearer {staff_token}"}
+
+    # Upload RFQ with HP-200 (line 1) & SG-300 (line 2) via RFQ-2026-005.xlsx
+    xlsx_bytes = (SAMPLE_RFQS / "RFQ-2026-005.xlsx").read_bytes()
+    rfq_up = tc.post(
+        "/api/v1/documents/upload",
+        headers=headers,
+        files={
+            "file": (
+                "RFQ-2026-005.xlsx",
+                xlsx_bytes,
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+        data={"document_type": "CUSTOMER_RFQ", "auto_create_case": "true"},
+    )
+    assert rfq_up.status_code == 201, rfq_up.text
+    assert rfq_up.json()["unmatched_part_numbers"] == []
+    case_id = rfq_up.json()["case_id"]
+
+    # Upload supplier quote linked to case_id
+    sq_up = tc.post(
+        "/api/v1/documents/upload",
+        headers=headers,
+        files={
+            "file": (
+                "sq_check.txt",
+                b"Supplier quote text for HP-200 and SG-300",
+                "text/plain",
+            )
+        },
+        data={"document_type": "SUPPLIER_QUOTE", "case_id": str(case_id)},
+    )
+    assert sq_up.status_code == 201, sq_up.text
+    sq_doc_id = sq_up.json()["document_id"]
+
+    base_items = [
+        {
+            "line_no": 1,
+            "extracted_part_number": "HP-200",
+            "raw_description": "Hydraulic Pump HP-200",
+            "quantity": 10,
+            "unit_price": "200.00",
+        },
+        {
+            "line_no": 2,
+            "extracted_part_number": "SG-300",
+            "raw_description": "Shaft Seal Gasket SG-300",
+            "quantity": 15,
+            "unit_price": "18.00",
+        },
+    ]
+
+    # Fix #1a: Unregistered supplier code SUP-999 -> 422 SUPPLIER_NOT_FOUND
+    bad_code = tc.patch(
+        f"/api/v1/documents/{sq_doc_id}/review",
+        headers=headers,
+        json={
+            "erp_supplier_code": "SUP-999",
+            "confirmed_data": {
+                "supplier_name": "Ghost Vendor",
+                "erp_supplier_code": "SUP-999",
+                "currency": "USD",
+                "items": base_items,
+            },
+        },
+    )
+    assert bad_code.status_code == 422
+    assert bad_code.json()["code"] == "SUPPLIER_NOT_FOUND"
+
+    # Fix #1b: Unregistered erp_supplier_id=999 -> 422 SUPPLIER_NOT_FOUND
+    bad_id = tc.patch(
+        f"/api/v1/documents/{sq_doc_id}/review",
+        headers=headers,
+        json={
+            "confirmed_data": {
+                "supplier_name": "Demo Parts Supplier",
+                "erp_supplier_id": 999,
+                "currency": "USD",
+                "items": base_items,
+            },
+        },
+    )
+    assert bad_id.status_code == 422
+    assert bad_id.json()["code"] == "SUPPLIER_NOT_FOUND"
+
+    # Fix #1c: Mismatched erp_supplier_id=1 (SUP-001) + erp_supplier_code=SUP-002 -> 422
+    mismatched_sup = tc.patch(
+        f"/api/v1/documents/{sq_doc_id}/review",
+        headers=headers,
+        json={
+            "confirmed_data": {
+                "supplier_name": "Demo Parts Supplier",
+                "erp_supplier_id": 1,
+                "erp_supplier_code": "SUP-002",
+                "currency": "USD",
+                "items": base_items,
+            },
+        },
+    )
+    assert mismatched_sup.status_code == 422
+    assert mismatched_sup.json()["code"] == "SUPPLIER_NOT_FOUND"
+
+    # Fix #1d: Unknown supplier name with no id/code -> 422 SUPPLIER_NOT_FOUND
+    bad_name = tc.patch(
+        f"/api/v1/documents/{sq_doc_id}/review",
+        headers=headers,
+        json={
+            "confirmed_data": {
+                "supplier_name": "Totally Unregistered Corp",
+                "currency": "USD",
+                "items": base_items,
+            },
+        },
+    )
+    assert bad_name.status_code == 422
+    assert bad_name.json()["code"] == "SUPPLIER_NOT_FOUND"
+
+    # Fix #2a: Mismatched part number ZZ-999 on line 2 MUST NOT silently attach to SG-300 -> 422
+    part_mismatch = tc.patch(
+        f"/api/v1/documents/{sq_doc_id}/review",
+        headers=headers,
+        json={
+            "erp_supplier_code": "SUP-001",
+            "confirmed_data": {
+                "supplier_name": "Demo Parts Supplier",
+                "erp_supplier_code": "SUP-001",
+                "currency": "USD",
+                "items": [
+                    base_items[0],
+                    {
+                        "line_no": 2,
+                        "extracted_part_number": "ZZ-999",
+                        "raw_description": "Wrong Part ZZ-999",
+                        "quantity": 15,
+                        "unit_price": "999.00",
+                    },
+                ],
+            },
+        },
+    )
+    assert part_mismatch.status_code == 422
+    mismatch_body = part_mismatch.json()
+    assert mismatch_body["code"] == "PART_NUMBER_MISMATCH"
+    assert mismatch_body["details"]["line_no"] == 2
+    assert mismatch_body["details"]["extracted_part_number"] == "ZZ-999"
+
+    # Fix #2b: Blank extracted_part_number with non-existent line_no=99 -> 422 PART_NUMBER_MISMATCH
+    bad_line = tc.patch(
+        f"/api/v1/documents/{sq_doc_id}/review",
+        headers=headers,
+        json={
+            "erp_supplier_code": "SUP-001",
+            "confirmed_data": {
+                "supplier_name": "Demo Parts Supplier",
+                "erp_supplier_code": "SUP-001",
+                "currency": "USD",
+                "items": [
+                    {
+                        "line_no": 99,
+                        "extracted_part_number": None,
+                        "raw_description": "No Matching Line",
+                        "quantity": 5,
+                        "unit_price": "10.00",
+                    }
+                ],
+            },
+        },
+    )
+    assert bad_line.status_code == 422
+    assert bad_line.json()["code"] == "PART_NUMBER_MISMATCH"
+
+    # Fix #2c: Blank extracted_part_number cleanly falls back to line_no=2 (attaches to SG-300)
+    blank_fallback = tc.patch(
+        f"/api/v1/documents/{sq_doc_id}/review",
+        headers=headers,
+        json={
+            "erp_supplier_code": "sup-001",
+            "confirmed_data": {
+                "supplier_name": "Demo Parts Supplier",
+                "erp_supplier_code": "SUP-001",
+                "currency": "USD",
+                "items": [
+                    base_items[0],
+                    {
+                        "line_no": 2,
+                        "extracted_part_number": "   ",
+                        "raw_description": "Shaft Seal Gasket (line fallback)",
+                        "quantity": 15,
+                        "unit_price": "18.00",
+                    },
+                ],
+            },
+        },
+    )
+    assert blank_fallback.status_code == 200, blank_fallback.text
+    db_session.expire_all()
+    sq_row = db_session.query(SupplierQuote).filter(SupplierQuote.document_id == sq_doc_id).one()
+    assert sq_row.erp_supplier_id == 1
+    assert sq_row.erp_supplier_code == "SUP-001"
+    assert sq_row.total_amount == Decimal("2270.00")
+
+    # Fix #1e: Supplier absent from local cache but present in live Mock ERP resolves cleanly
+    def _erp_with_sup003(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/erp/v1/suppliers":
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "id": 3,
+                            "supplier_code": "SUP-003",
+                            "supplier_name": "Busan Marine Trading",
+                            "is_active": True,
+                        }
+                    ],
+                    "total": 1,
+                },
+            )
+        return httpx.Response(404)
+
+    tc.app.dependency_overrides[get_erp_client] = lambda: ErpClient(
+        base_url="http://mock-erp.live:8001",
+        api_key="test-key",
+        timeout=1.0,
+        transport=httpx.MockTransport(_erp_with_sup003),
+    )
+    erp_live_review = tc.patch(
+        f"/api/v1/documents/{sq_doc_id}/review",
+        headers=headers,
+        json={
+            "erp_supplier_code": "SUP-003",
+            "confirmed_data": {
+                "supplier_name": "Busan Marine Trading",
+                "erp_supplier_id": 3,
+                "erp_supplier_code": "SUP-003",
+                "currency": "USD",
+                "items": base_items,
+            },
+        },
+    )
+    assert erp_live_review.status_code == 200, erp_live_review.text
+    db_session.expire_all()
+    sq_updated = (
+        db_session.query(SupplierQuote).filter(SupplierQuote.document_id == sq_doc_id).one()
+    )
+    assert sq_updated.erp_supplier_id == 3
+    assert sq_updated.erp_supplier_code == "SUP-003"
+    assert sq_updated.supplier_name == "Busan Marine Trading"
 

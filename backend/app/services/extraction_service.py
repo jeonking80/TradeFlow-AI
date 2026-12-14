@@ -10,6 +10,7 @@ Implements the 4-layer Prompt Injection Defense (`docs/01` Section 6.4):
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -33,6 +34,8 @@ from app.config import Settings, get_settings
 from app.core.errors import LlmUnavailableError
 from app.models.operations import SystemSetting
 from app.services.ocr_service import OcrResult
+
+logger = logging.getLogger(__name__)
 
 DECIMAL_2 = Decimal("0.01")
 DEFAULT_OCR_CONFIDENCE_THRESHOLD = Decimal("70.00")
@@ -487,7 +490,6 @@ class GeminiStructuredExtractor:
             response_schema=build_gemini_response_schema(schema_cls),
             tools=None,
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-            temperature=0.0,
         )
 
         try:
@@ -499,8 +501,13 @@ class GeminiStructuredExtractor:
         except LlmUnavailableError:
             raise
         except Exception as exc:
+            logger.exception(
+                "Gemini structured extraction request failed (model=%s, document_type=%s)",
+                target_model,
+                document_type,
+            )
             raise LlmUnavailableError(
-                f"Gemini structured extraction request failed: {exc}",
+                "Structured document extraction failed due to an upstream LLM service error.",
                 code="LLM_UPSTREAM_ERROR",
                 details={"provider": "google-genai", "model": target_model},
             ) from exc
@@ -516,8 +523,15 @@ class GeminiStructuredExtractor:
                     return schema_cls.model_validate(parsed.model_dump())
                 return schema_cls.model_validate(parsed)
         except PydanticValidationError as exc:
+            logger.warning(
+                "Gemini structured extraction schema validation failed "
+                "(model=%s, document_type=%s, error_count=%d)",
+                target_model,
+                document_type,
+                exc.error_count(),
+            )
             raise LlmUnavailableError(
-                "Gemini API returned structured data that failed strict schema validation.",
+                "Structured document extraction returned an invalid response schema.",
                 code="LLM_UPSTREAM_ERROR",
                 details={
                     "provider": "google-genai",
@@ -526,8 +540,13 @@ class GeminiStructuredExtractor:
                 },
             ) from exc
 
+        logger.warning(
+            "Gemini structured extraction returned an empty response (model=%s, document_type=%s)",
+            target_model,
+            document_type,
+        )
         raise LlmUnavailableError(
-            "Gemini API returned an empty structured extraction response.",
+            "Structured document extraction failed due to an upstream LLM service error.",
             code="LLM_UPSTREAM_ERROR",
             details={"provider": "google-genai", "model": target_model},
         )

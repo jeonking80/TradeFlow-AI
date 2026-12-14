@@ -13,11 +13,13 @@ from sqlalchemy.schema import CreateTable
 from app.core.security import create_access_token
 from app.db import get_db
 from app.main import create_app
+from app.models.agent import AgentRun, PendingClarification
 from app.models.cases import Document, RfqCase, RfqCaseItem
 from app.models.enums import UserRole
 from app.models.master import Customer, ProductCache, ProductTradeMeta, User
 from app.models.operations import ErpSyncLog, SystemSetting
 from app.models.procurement import SupplierQuote, SupplierQuoteItem, SupplierRfq
+from app.models.trade_docs import PurchaseOrder, Quotation
 from app.seed import seed_database
 
 
@@ -27,9 +29,9 @@ def _compile_create_table_sqlite(
     compiler: object,
     **kw: object,
 ) -> str:
-    """Strip PostgreSQL-only ::jsonb casts when compiling DDL for in-memory SQLite unit tests."""
+    """Strip PostgreSQL-only casts/defaults when compiling DDL for in-memory SQLite unit tests."""
     ddl: str = compiler.visit_create_table(element, **kw)  # type: ignore[attr-defined]
-    return ddl.replace("::jsonb", "")
+    return ddl.replace("::jsonb", "").replace(" DEFAULT gen_random_uuid()", "")
 
 
 @pytest.fixture()
@@ -52,6 +54,10 @@ def db_session() -> Generator[Session, None, None]:
         SupplierRfq,
         SupplierQuote,
         SupplierQuoteItem,
+        AgentRun,
+        PendingClarification,
+        Quotation,
+        PurchaseOrder,
         ErpSyncLog,
         SystemSetting,
     ):

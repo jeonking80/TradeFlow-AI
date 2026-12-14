@@ -116,6 +116,28 @@ DEMO_PRODUCTS: tuple[dict[str, Any], ...] = (
         "unit": "EA",
         "hs_code": "8413.60",
         "origin_country": "Japan",
+        "suppliers_json": [
+            {
+                "erp_supplier_id": 1,
+                "erp_supplier_code": "SUP-001",
+                "supplier_name": "Demo Parts Supplier",
+                "country": "Republic of Korea",
+                "contact_email": "sales@demoparts.example",
+                "lead_time_days": 21,
+                "last_purchase_price": "200.00",
+                "is_preferred": True,
+            },
+            {
+                "erp_supplier_id": 2,
+                "erp_supplier_code": "SUP-002",
+                "supplier_name": "Sample Marine Supply",
+                "country": "Republic of Korea",
+                "contact_email": "quotes@samplemarine.example",
+                "lead_time_days": 35,
+                "last_purchase_price": "205.00",
+                "is_preferred": False,
+            },
+        ],
     },
     {
         "erp_product_id": 2,
@@ -127,6 +149,28 @@ DEMO_PRODUCTS: tuple[dict[str, Any], ...] = (
         "unit": "EA",
         "hs_code": "8481.80",
         "origin_country": "Republic of Korea",
+        "suppliers_json": [
+            {
+                "erp_supplier_id": 1,
+                "erp_supplier_code": "SUP-001",
+                "supplier_name": "Demo Parts Supplier",
+                "country": "Republic of Korea",
+                "contact_email": "sales@demoparts.example",
+                "lead_time_days": 21,
+                "last_purchase_price": "52.00",
+                "is_preferred": True,
+            },
+            {
+                "erp_supplier_id": 2,
+                "erp_supplier_code": "SUP-002",
+                "supplier_name": "Sample Marine Supply",
+                "country": "Republic of Korea",
+                "contact_email": "quotes@samplemarine.example",
+                "lead_time_days": 35,
+                "last_purchase_price": "50.00",
+                "is_preferred": False,
+            },
+        ],
     },
     {
         "erp_product_id": 3,
@@ -138,6 +182,18 @@ DEMO_PRODUCTS: tuple[dict[str, Any], ...] = (
         "unit": "EA",
         "hs_code": "8413.91",
         "origin_country": "Japan",
+        "suppliers_json": [
+            {
+                "erp_supplier_id": 2,
+                "erp_supplier_code": "SUP-002",
+                "supplier_name": "Sample Marine Supply",
+                "country": "Republic of Korea",
+                "contact_email": "quotes@samplemarine.example",
+                "lead_time_days": 28,
+                "last_purchase_price": "82.00",
+                "is_preferred": True,
+            },
+        ],
     },
     {
         "erp_product_id": 4,
@@ -149,6 +205,18 @@ DEMO_PRODUCTS: tuple[dict[str, Any], ...] = (
         "unit": "EA",
         "hs_code": "8484.20",
         "origin_country": "Republic of Korea",
+        "suppliers_json": [
+            {
+                "erp_supplier_id": 1,
+                "erp_supplier_code": "SUP-001",
+                "supplier_name": "Demo Parts Supplier",
+                "country": "Republic of Korea",
+                "contact_email": "sales@demoparts.example",
+                "lead_time_days": 14,
+                "last_purchase_price": "18.00",
+                "is_preferred": True,
+            },
+        ],
     },
     {
         "erp_product_id": 5,
@@ -160,6 +228,7 @@ DEMO_PRODUCTS: tuple[dict[str, Any], ...] = (
         "unit": "EA",
         "hs_code": "9026.20",
         "origin_country": "Germany",
+        "suppliers_json": [],
     },
 )
 
@@ -245,6 +314,7 @@ def seed_database(db: Session) -> dict[str, int]:
         product = db.execute(
             select(ProductCache).where(ProductCache.part_number == prod_spec["part_number"])
         ).scalar_one_or_none()
+        seeded_suppliers = [dict(entry) for entry in prod_spec["suppliers_json"]]
         if product is None:
             product = ProductCache(
                 erp_product_id=prod_spec["erp_product_id"],
@@ -254,11 +324,15 @@ def seed_database(db: Session) -> dict[str, int]:
                 specification=prod_spec["specification"],
                 manufacturer=prod_spec["manufacturer"],
                 unit=prod_spec["unit"],
+                suppliers_json=seeded_suppliers,
                 is_active=True,
             )
             db.add(product)
             db.flush()
             products_created += 1
+        elif not product.suppliers_json and seeded_suppliers:
+            product.suppliers_json = seeded_suppliers
+            db.add(product)
 
         existing_meta = db.execute(
             select(ProductTradeMeta).where(ProductTradeMeta.product_cache_id == product.id)

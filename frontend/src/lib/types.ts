@@ -438,6 +438,7 @@ export interface DocumentListItem {
 export interface DocumentDetailResponse extends DocumentListItem {
   raw_text: string | null;
   extracted_data: Record<string, unknown> | null;
+  unmatched_part_numbers?: string[];
 }
 
 export interface DocumentUploadResponse {
@@ -454,6 +455,7 @@ export interface DocumentUploadResponse {
   extracted_data: Record<string, unknown> | null;
   uncertain_fields: UncertainField[];
   missing_fields: string[];
+  unmatched_part_numbers?: string[];
   injection_warning: boolean;
   created_at: string;
 }
