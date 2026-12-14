@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import re
 from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape
@@ -34,7 +35,7 @@ from app.models.trade_docs import (
     Quotation,
     QuotationItem,
 )
-from app.services.pricing_service import format_money
+from app.services.pricing_service import q2
 
 ISSUER_BRAND = "TRADEFLOW"
 ISSUER_COMPANY = "Marine Parts Trading Co."
@@ -50,6 +51,33 @@ WARN_BG = colors.HexColor("#FEF3C7")
 
 _SAFE_DOC_NO_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _XML_ILLEGAL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_INTERNAL_LEAD_TIME_PAREN_RE = re.compile(
+    r"\s*\([^)]*(?:supplier|inspection/shipping|in-stock)[^)]*\)",
+    re.IGNORECASE,
+)
+
+
+def _fmt_pdf_money(value: Decimal | str | int | float | None) -> str:
+    """Format a monetary amount with thousands separator and 2 decimals for PDFs."""
+    if value is None:
+        return "0.00"
+    if isinstance(value, str):
+        cleaned = value.replace(",", "").strip()
+        if not cleaned:
+            return "0.00"
+        return f"{q2(cleaned):,.2f}"
+    return f"{q2(value):,.2f}"
+
+
+def _format_customer_delivery_terms(delivery_terms: str | None) -> str:
+    """Strip internal supplier/buffer breakdowns from customer Quotation PDF delivery text."""
+    if not delivery_terms:
+        return "-"
+    cleaned = _INTERNAL_LEAD_TIME_PAREN_RE.sub("", delivery_terms).strip()
+    if "supplier" in cleaned.lower():
+        cleaned = re.sub(r"\s*\([^)]*\)", "", cleaned).strip()
+        cleaned = re.sub(r"\bsupplier\b", "", cleaned, flags=re.IGNORECASE).strip()
+    return re.sub(r"\s{2,}", " ", cleaned) or "-"
 
 
 def _safe_filename(doc_no: str) -> str:
@@ -373,7 +401,7 @@ def generate_srfq_pdf(
                     "Supplier Code",
                     srfq.erp_supplier_code or "-",
                 ),
-                ("Supplier Email", srfq.supplier_email or "-", "Status", srfq.status),
+                ("Supplier Email", srfq.supplier_email or "-", "Currency", "USD"),
                 ("Incoterms (Ref)", case.incoterms, "Response Due", due_str),
                 (
                     "Port of Loading",
@@ -481,7 +509,7 @@ def generate_quotation_pdf(
                     "Port of Discharge",
                     quotation.port_of_discharge or "-",
                     "Delivery Lead Time",
-                    quotation.delivery_terms or "-",
+                    _format_customer_delivery_terms(quotation.delivery_terms),
                 ),
             ],
         )
@@ -510,8 +538,8 @@ def generate_quotation_pdf(
                 _p(qi.hs_code, styles["td"]),
                 _p(qi.origin_country, styles["td"]),
                 _p(f"{qi.quantity} {qi.unit}", styles["td_right"]),
-                _p(format_money(qi.unit_sell_price), styles["td_right"]),
-                _p(format_money(qi.line_sell), styles["td_right"]),
+                _p(_fmt_pdf_money(qi.unit_sell_price), styles["td_right"]),
+                _p(_fmt_pdf_money(qi.line_sell), styles["td_right"]),
             ]
         )
 
@@ -540,7 +568,7 @@ def generate_quotation_pdf(
     totals_rows: list[list[Any]] = [
         [
             _p("Subtotal (USD)", styles["total_label"]),
-            _p(f"USD {format_money(quotation.total_sell)}", styles["td_right"]),
+            _p(f"USD {_fmt_pdf_money(quotation.total_sell)}", styles["td_right"]),
         ]
     ]
     if quotation.surcharge_amount > 0 or quotation.requires_manual_surcharge:
@@ -552,13 +580,13 @@ def generate_quotation_pdf(
         totals_rows.append(
             [
                 _p(surcharge_desc, styles["total_label"]),
-                _p(f"USD {format_money(quotation.surcharge_amount)}", styles["td_right"]),
+                _p(f"USD {_fmt_pdf_money(quotation.surcharge_amount)}", styles["td_right"]),
             ]
         )
     totals_rows.append(
         [
             _p("GRAND TOTAL (USD)", styles["total_label"]),
-            _p(f"USD {format_money(quotation.grand_total)}", styles["total_value"]),
+            _p(f"USD {_fmt_pdf_money(quotation.grand_total)}", styles["total_value"]),
         ]
     )
 
@@ -631,7 +659,7 @@ def generate_purchase_order_pdf(
                     "ERP PO No.",
                     po.erp_po_no or "Pending Sync",
                 ),
-                ("Idempotency Key", str(po.idempotency_key), "Notes", po.notes or "-"),
+                ("Port of Loading", case.port_of_loading, "Notes", po.notes or "-"),
             ],
         )
     )
@@ -657,8 +685,8 @@ def generate_purchase_order_pdf(
                 _p(item.product_name, styles["td"]),
                 _p(item.quantity, styles["td_right"]),
                 _p(item.unit, styles["td_center"]),
-                _p(format_money(item.unit_cost), styles["td_right"]),
-                _p(format_money(item.line_total), styles["td_right"]),
+                _p(_fmt_pdf_money(item.unit_cost), styles["td_right"]),
+                _p(_fmt_pdf_money(item.line_total), styles["td_right"]),
             ]
         )
 
@@ -688,7 +716,7 @@ def generate_purchase_order_pdf(
         [
             [
                 _p("TOTAL PURCHASE AMOUNT (USD)", styles["total_label"]),
-                _p(f"USD {format_money(po.total_amount)}", styles["total_value"]),
+                _p(f"USD {_fmt_pdf_money(po.total_amount)}", styles["total_value"]),
             ]
         ],
         colWidths=[132 * mm, 48 * mm],
@@ -796,8 +824,8 @@ def generate_invoice_pdf(
                 _p(item.get("hs_code") or "-", styles["td"]),
                 _p(item.get("origin_country") or "-", styles["td"]),
                 _p(f"{item.get('quantity', '')} {unit}", styles["td_right"]),
-                _p(item.get("unit_sell_price") or "0.00", styles["td_right"]),
-                _p(item.get("line_total") or "0.00", styles["td_right"]),
+                _p(_fmt_pdf_money(item.get("unit_sell_price")), styles["td_right"]),
+                _p(_fmt_pdf_money(item.get("line_total")), styles["td_right"]),
             ]
         )
 
@@ -826,20 +854,20 @@ def generate_invoice_pdf(
     totals_rows: list[list[Any]] = [
         [
             _p("Subtotal (USD)", styles["total_label"]),
-            _p(f"USD {format_money(invoice.subtotal_amount)}", styles["td_right"]),
+            _p(f"USD {_fmt_pdf_money(invoice.subtotal_amount)}", styles["td_right"]),
         ]
     ]
     if invoice.surcharge_amount > 0:
         totals_rows.append(
             [
                 _p("Freight / Insurance Surcharge (USD)", styles["total_label"]),
-                _p(f"USD {format_money(invoice.surcharge_amount)}", styles["td_right"]),
+                _p(f"USD {_fmt_pdf_money(invoice.surcharge_amount)}", styles["td_right"]),
             ]
         )
     totals_rows.append(
         [
             _p("TOTAL INVOICE AMOUNT (USD)", styles["total_label"]),
-            _p(f"USD {format_money(invoice.total_amount)}", styles["total_value"]),
+            _p(f"USD {_fmt_pdf_money(invoice.total_amount)}", styles["total_value"]),
         ]
     )
 

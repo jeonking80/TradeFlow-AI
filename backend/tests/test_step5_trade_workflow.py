@@ -318,6 +318,7 @@ def test_full_procurement_flow_pricing_and_4_pdfs(
     assert srfq1["srfq_no"] in srfq_text
     assert "HP-200" in srfq_text
     assert "Authorized Signature" in srfq_text
+    assert "Status" not in srfq_text
 
     # 4) Seed Supplier Quotes -> Compare -> Select SUP-001
     case_items = (
@@ -396,10 +397,15 @@ def test_full_procurement_flow_pricing_and_4_pdfs(
     quo_text = _extract_pdf_text(quo_pdf_res.content)
     assert "TRADEFLOW" in quo_text
     assert quo["quotation_no"] in quo_text
-    assert "3800.00" in quo_text
+    assert "3,800.00" in quo_text
+    assert "2,500.00" in quo_text
+    assert "1,300.00" in quo_text
     assert "8413.60" in quo_text
     assert "Japan" in quo_text
     assert "FOB Busan" in quo_text
+    assert "28 days after order" in quo_text
+    assert "supplier 21d" not in quo_text.lower()
+    assert "supplier" not in quo_text.lower()
     assert "Authorized Signature" in quo_text
 
     # 6) Approve Quotation (STAFF OK since margin 20.00% >= 15.00%)
@@ -463,8 +469,12 @@ def test_full_procurement_flow_pricing_and_4_pdfs(
     po_text = _extract_pdf_text(po_pdf_res.content)
     assert "PURCHASE ORDER" in po_text
     assert po_body["po_no"] in po_text
-    assert "3040.00" in po_text
+    assert "3,040.00" in po_text
+    assert "2,000.00" in po_text
+    assert "1,040.00" in po_text
     assert "Demo Parts Supplier" in po_text
+    assert "Idempotency Key" not in po_text
+    assert po_body["idempotency_key"] not in po_text
     assert "Authorized Signature" in po_text
 
     # 9) Create Commercial Invoice (ORDERED -> INVOICED)
@@ -503,7 +513,9 @@ def test_full_procurement_flow_pricing_and_4_pdfs(
     assert inv_doc["invoice_no"] in inv_text
     assert "2027-01-08" in inv_text
     assert "MV BUSAN EXPRESS" in inv_text
-    assert "3800.00" in inv_text
+    assert "3,800.00" in inv_text
+    assert "2,500.00" in inv_text
+    assert "1,300.00" in inv_text
     assert "8413.60" in inv_text
     assert "Authorized Signature" in inv_text
 
@@ -1371,4 +1383,285 @@ def test_review_major2_major3_and_pdf_control_chars(
         headers=headers,
         json={"status": "CANCELLED"},
     ).status_code == 409
+
+
+def test_fob_reversion_surcharge_reset_and_fob_surcharge_rejection(
+    step5_client: tuple[TestClient, dict[str, dict[str, Any]]],
+    db_session: Session,
+    staff_token: str,
+) -> None:
+    """Verify reverting CIF -> FOB resets surcharge & case fields, and FOB rejects >0 surcharge."""
+    tc, _inv = step5_client
+    headers = {"Authorization": f"Bearer {staff_token}"}
+
+    customer = (
+        db_session.query(Customer)
+        .filter(Customer.company_name == "Ocean Marine Engineering")
+        .one()
+    )
+
+    # All-inventory procurement-free case with SG-300 x 10 ($180 cost -> $225 sell at 25% markup)
+    case_res = tc.post(
+        "/api/v1/cases",
+        headers=headers,
+        json={
+            "customer_id": customer.id,
+            "incoterms": "CIF Singapore",
+            "port_of_discharge": "Singapore",
+            "items": [{"raw_part_number": "SG-300", "quantity": 10}],
+        },
+    )
+    assert case_res.status_code == 201
+    case_id = case_res.json()["id"]
+    assert tc.post(f"/api/v1/cases/{case_id}/check-inventory", headers=headers).status_code == 200
+
+    # Create CIF quotation v1 with $150.00 confirmed surcharge -> grand_total = $375.00
+    q1_res = tc.post(
+        "/api/v1/quotations",
+        headers=headers,
+        json={
+            "case_id": case_id,
+            "incoterms": "CIF Singapore",
+            "surcharge_amount": "150.00",
+            "surcharge_note": "Ocean freight & insurance",
+            "surcharge_confirmed": True,
+        },
+    )
+    assert q1_res.status_code == 201, q1_res.text
+    q1 = q1_res.json()
+    assert q1["version"] == 1
+    assert q1["requires_manual_surcharge"] is True
+    assert q1["surcharge_amount"] == "150.00"
+    assert q1["surcharge_confirmed"] is True
+    assert q1["total_sell"] == "225.00"
+    assert q1["grand_total"] == "375.00"
+
+    # Explicit positive surcharge on FOB via PATCH -> 422 SURCHARGE_NOT_ALLOWED_FOR_FOB
+    bad_patch = tc.patch(
+        f"/api/v1/quotations/{q1['id']}",
+        headers=headers,
+        json={"incoterms": "FOB Busan", "surcharge_amount": "50.00"},
+    )
+    assert bad_patch.status_code == 422
+    assert bad_patch.json()["code"] == "SURCHARGE_NOT_ALLOWED_FOR_FOB"
+
+    # Explicit positive surcharge on FOB via POST -> 422 SURCHARGE_NOT_ALLOWED_FOR_FOB
+    bad_post = tc.post(
+        "/api/v1/quotations",
+        headers=headers,
+        json={"case_id": case_id, "incoterms": "FOB Busan", "surcharge_amount": "25.00"},
+    )
+    assert bad_post.status_code == 422
+    assert bad_post.json()["code"] == "SURCHARGE_NOT_ALLOWED_FOR_FOB"
+
+    # Confirm q1 was NOT superseded by the rejected validation attempts
+    q1_still_pending = tc.get(f"/api/v1/quotations/{q1['id']}", headers=headers).json()
+    assert q1_still_pending["status"] == "PENDING_APPROVAL"
+
+    # PATCH reverting from CIF Singapore back to FOB Busan -> resets surcharge cleanly!
+    q2_res = tc.patch(
+        f"/api/v1/quotations/{q1['id']}",
+        headers=headers,
+        json={"incoterms": "FOB Busan"},
+    )
+    assert q2_res.status_code == 200, q2_res.text
+    q2 = q2_res.json()
+    assert q2["version"] == 2
+    assert q2["incoterms"] == "FOB Busan"
+    assert q2["requires_manual_surcharge"] is False
+    assert q2["surcharge_amount"] == "0.00"
+    assert q2["surcharge_note"] is None
+    assert q2["surcharge_confirmed"] is False
+    assert q2["total_sell"] == "225.00"
+    assert q2["grand_total"] == "225.00"
+
+    # Verify case row was also reset to FOB / 0.00 / None / False
+    case_detail = tc.get(f"/api/v1/cases/{case_id}", headers=headers).json()
+    assert case_detail["incoterms"] == "FOB Busan"
+    assert case_detail["requires_manual_surcharge"] is False
+    assert case_detail["surcharge_amount"] == "0.00"
+    assert case_detail["surcharge_note"] is None
+    assert case_detail["surcharge_confirmed"] is False
+
+    # Approving reverted FOB quotation succeeds even with surcharge_confirmed=False
+    app_res = tc.post(
+        f"/api/v1/quotations/{q2['id']}/approve",
+        headers=headers,
+        json={"approval_comment": "FOB reverted cleanly"},
+    )
+    assert app_res.status_code == 200, app_res.text
+    assert app_res.json()["case_status"] == "APPROVED"
+
+    # Also verify POST /quotations reverting a CIF case directly to FOB resets surcharge
+    c2_res = tc.post(
+        "/api/v1/cases",
+        headers=headers,
+        json={
+            "customer_id": customer.id,
+            "incoterms": "CIF Singapore",
+            "port_of_discharge": "Singapore",
+            "surcharge_amount": "150.00",
+            "surcharge_note": "Initial CIF freight",
+            "surcharge_confirmed": True,
+            "items": [{"raw_part_number": "SG-300", "quantity": 10}],
+        },
+    )
+    assert c2_res.status_code == 201
+    c2_id = c2_res.json()["id"]
+    assert tc.post(f"/api/v1/cases/{c2_id}/check-inventory", headers=headers).status_code == 200
+
+    post_fob = tc.post(
+        "/api/v1/quotations",
+        headers=headers,
+        json={"case_id": c2_id, "incoterms": "FOB Busan"},
+    )
+    assert post_fob.status_code == 201, post_fob.text
+    pf = post_fob.json()
+    assert pf["requires_manual_surcharge"] is False
+    assert pf["surcharge_amount"] == "0.00"
+    assert pf["surcharge_note"] is None
+    assert pf["surcharge_confirmed"] is False
+    assert pf["grand_total"] == pf["total_sell"] == "225.00"
+
+
+def test_strict_quotation_schemas_noop_version_preservation_and_reject_previous_status(
+    step5_client: tuple[TestClient, dict[str, dict[str, Any]]],
+    db_session: Session,
+    staff_token: str,
+) -> None:
+    """Verify extra='forbid' on quotation schemas, no-op version preservation, valid_until
+    preservation, REJECTED revision versioning, and reject(cancel_case=True) previous_status."""
+    tc, _inv = step5_client
+    headers = {"Authorization": f"Bearer {staff_token}"}
+
+    customer = (
+        db_session.query(Customer)
+        .filter(Customer.company_name == "Ocean Marine Engineering")
+        .one()
+    )
+
+    case_res = tc.post(
+        "/api/v1/cases",
+        headers=headers,
+        json={
+            "customer_id": customer.id,
+            "incoterms": "FOB Busan",
+            "port_of_discharge": "Singapore",
+            "items": [{"raw_part_number": "SG-300", "quantity": 10}],
+        },
+    )
+    assert case_res.status_code == 201
+    case_id = case_res.json()["id"]
+    assert tc.post(f"/api/v1/cases/{case_id}/check-inventory", headers=headers).status_code == 200
+
+    # 1) Unknown fields rejected with 422 on POST /quotations
+    extra_create = tc.post(
+        "/api/v1/quotations",
+        headers=headers,
+        json={"case_id": case_id, "unknown_field": "nope"},
+    )
+    assert extra_create.status_code == 422
+
+    # Create v1 with custom validity_days=45
+    v1_res = tc.post(
+        "/api/v1/quotations",
+        headers=headers,
+        json={"case_id": case_id, "validity_days": 45},
+    )
+    assert v1_res.status_code == 201, v1_res.text
+    v1 = v1_res.json()
+    assert v1["version"] == 1
+
+    # Also verify in-stock Quotation PDF strips "(in-stock inspection/shipping 7d)"
+    in_stock_pdf = tc.get(f"/api/v1/quotations/{v1['id']}/pdf", headers=headers)
+    assert in_stock_pdf.status_code == 200
+    in_stock_text = _extract_pdf_text(in_stock_pdf.content)
+    assert "7 days after order" in in_stock_text
+    assert "in-stock inspection/shipping" not in in_stock_text.lower()
+    assert "supplier" not in in_stock_text.lower()
+
+    # Unknown fields rejected with 422 on PATCH, approve, reject
+    assert (
+        tc.patch(
+            f"/api/v1/quotations/{v1['id']}",
+            headers=headers,
+            json={"bogus_key": 123},
+        ).status_code
+        == 422
+    )
+    assert (
+        tc.post(
+            f"/api/v1/quotations/{v1['id']}/approve",
+            headers=headers,
+            json={"approval_comment": "ok", "extra_flag": True},
+        ).status_code
+        == 422
+    )
+    assert (
+        tc.post(
+            f"/api/v1/quotations/{v1['id']}/reject",
+            headers=headers,
+            json={"reject_reason": "test", "extra_flag": True},
+        ).status_code
+        == 422
+    )
+
+    # 2) No-op PATCH ({} and identical values) preserves v1 without superseding
+    noop_patch = tc.patch(f"/api/v1/quotations/{v1['id']}", headers=headers, json={})
+    assert noop_patch.status_code == 200, noop_patch.text
+    assert noop_patch.json()["id"] == v1["id"]
+    assert noop_patch.json()["version"] == 1
+    assert noop_patch.json()["valid_until"] == v1["valid_until"]
+    assert noop_patch.json()["status"] == "PENDING_APPROVAL"
+
+    # 3) No-op repeat POST returns existing active v1 without superseding or incrementing version
+    noop_post = tc.post("/api/v1/quotations", headers=headers, json={"case_id": case_id})
+    assert noop_post.status_code in (200, 201), noop_post.text
+    assert noop_post.json()["id"] == v1["id"]
+    assert noop_post.json()["version"] == 1
+    assert noop_post.json()["status"] == "PENDING_APPROVAL"
+
+    # 4) PATCH changing payment_terms with validity_days omitted preserves v1.valid_until
+    v2_res = tc.patch(
+        f"/api/v1/quotations/{v1['id']}",
+        headers=headers,
+        json={"payment_terms": "T/T 15 days"},
+    )
+    assert v2_res.status_code == 200, v2_res.text
+    v2 = v2_res.json()
+    assert v2["id"] != v1["id"]
+    assert v2["version"] == 2
+    assert v2["valid_until"] == v1["valid_until"]
+    assert v2["payment_terms"] == "T/T 15 days"
+
+    # 5) Revising a REJECTED quotation with {} MUST create a new active PENDING_APPROVAL version!
+    rej_open = tc.post(
+        f"/api/v1/quotations/{v2['id']}/reject",
+        headers=headers,
+        json={"reject_reason": "Re-issue after internal review", "cancel_case": False},
+    )
+    assert rej_open.status_code == 200
+    assert rej_open.json()["status"] == "REJECTED"
+
+    v3_res = tc.patch(f"/api/v1/quotations/{v2['id']}", headers=headers, json={})
+    assert v3_res.status_code == 200, v3_res.text
+    v3 = v3_res.json()
+    assert v3["id"] != v2["id"]
+    assert v3["version"] == 3
+    assert v3["status"] == "PENDING_APPROVAL"
+    assert v3["valid_until"] == v2["valid_until"]
+
+    # 6) Reject with cancel_case=True records case.previous_status before setting CANCELLED
+    rej_cancel = tc.post(
+        f"/api/v1/quotations/{v3['id']}/reject",
+        headers=headers,
+        json={"reject_reason": "Customer withdrew inquiry", "cancel_case": True},
+    )
+    assert rej_cancel.status_code == 200, rej_cancel.text
+    assert rej_cancel.json()["case_status"] == "CANCELLED"
+
+    case_after = tc.get(f"/api/v1/cases/{case_id}", headers=headers).json()
+    assert case_after["status"] == "CANCELLED"
+    assert case_after["previous_status"] == "QUOTATION_PENDING_APPROVAL"
+
 

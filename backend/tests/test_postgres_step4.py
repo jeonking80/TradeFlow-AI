@@ -506,13 +506,17 @@ def test_postgres_documents_upload_seq_case_no_dedup_review_and_dev_db_untouched
 
         # Open clarification -> 409
         with pytest.raises(InvalidStateTransitionError):
-            validate_case_transition(db, pg_case, CaseStatus.QUOTATION_PENDING_APPROVAL)
+            validate_case_transition(
+                db, pg_case, CaseStatus.QUOTATION_PENDING_APPROVAL, is_agent=False
+            )
 
         clar.status = "RESOLVED"
         db.add(clar)
         db.commit()
         assert (
-            validate_case_transition(db, pg_case, CaseStatus.QUOTATION_PENDING_APPROVAL)
+            validate_case_transition(
+                db, pg_case, CaseStatus.QUOTATION_PENDING_APPROVAL, is_agent=False
+            )
             == CaseStatus.QUOTATION_PENDING_APPROVAL
         )
 
@@ -543,7 +547,9 @@ def test_postgres_documents_upload_seq_case_no_dedup_review_and_dev_db_untouched
         db.commit()
 
         with pytest.raises(ConflictError) as pg_cif:
-            validate_case_transition(db, pg_case, CaseStatus.APPROVED, actor_role=UserRole.MANAGER)
+            validate_case_transition(
+                db, pg_case, CaseStatus.APPROVED, actor_role=UserRole.MANAGER, is_agent=False
+            )
         assert pg_cif.value.code == "SURCHARGE_NOT_CONFIRMED"
 
         pg_case.surcharge_confirmed = True
@@ -552,11 +558,15 @@ def test_postgres_documents_upload_seq_case_no_dedup_review_and_dev_db_untouched
         db.commit()
 
         with pytest.raises(ForbiddenError) as pg_low_margin:
-            validate_case_transition(db, pg_case, CaseStatus.APPROVED, actor_role=UserRole.STAFF)
+            validate_case_transition(
+                db, pg_case, CaseStatus.APPROVED, actor_role=UserRole.STAFF, is_agent=False
+            )
         assert pg_low_margin.value.code == "MANAGER_APPROVAL_REQUIRED"
 
         assert (
-            validate_case_transition(db, pg_case, CaseStatus.APPROVED, actor_role=UserRole.MANAGER)
+            validate_case_transition(
+                db, pg_case, CaseStatus.APPROVED, actor_role=UserRole.MANAGER, is_agent=False
+            )
             == CaseStatus.APPROVED
         )
 
@@ -578,11 +588,15 @@ def test_postgres_documents_upload_seq_case_no_dedup_review_and_dev_db_untouched
         db.commit()
 
         with pytest.raises(ForbiddenError) as pg_po_err:
-            validate_case_transition(db, pg_case, CaseStatus.CANCELLED, actor_role=UserRole.STAFF)
+            validate_case_transition(
+                db, pg_case, CaseStatus.CANCELLED, actor_role=UserRole.STAFF, is_agent=False
+            )
         assert pg_po_err.value.code == "MANAGER_APPROVAL_REQUIRED"
 
         assert (
-            validate_case_transition(db, pg_case, CaseStatus.CANCELLED, actor_role=UserRole.MANAGER)
+            validate_case_transition(
+                db, pg_case, CaseStatus.CANCELLED, actor_role=UserRole.MANAGER, is_agent=False
+            )
             == CaseStatus.CANCELLED
         )
 

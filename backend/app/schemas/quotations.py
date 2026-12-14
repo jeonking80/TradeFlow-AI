@@ -5,10 +5,12 @@ from __future__ import annotations
 from datetime import date, datetime
 from decimal import Decimal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class QuotationCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     case_id: int = Field(ge=1)
     markup_rate: Decimal | None = Field(default=None, ge=Decimal("0.00"), le=Decimal("999.99"))
     incoterms: str | None = Field(default=None, min_length=2, max_length=50)
@@ -22,6 +24,8 @@ class QuotationCreateRequest(BaseModel):
 
 
 class QuotationPatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     markup_rate: Decimal | None = Field(default=None, ge=Decimal("0.00"), le=Decimal("999.99"))
     incoterms: str | None = Field(default=None, min_length=2, max_length=50)
     port_of_loading: str | None = Field(default=None, min_length=2, max_length=100)
@@ -94,6 +98,8 @@ class QuotationListResponse(BaseModel):
 
 
 class QuotationApproveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     approval_comment: str | None = Field(default=None, max_length=1000)
     generate_reply_email_draft: bool = True
 
@@ -111,6 +117,8 @@ class QuotationApproveResponse(BaseModel):
 
 
 class QuotationRejectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     reject_reason: str = Field(min_length=1, max_length=1000)
     cancel_case: bool = False
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 
 from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy import func, select
@@ -39,6 +40,7 @@ from app.services.extraction_service import is_non_fob_incoterms
 from app.services.pdf_service import generate_quotation_pdf, pdf_content_disposition
 from app.services.pricing_service import (
     DEFAULT_QUOTATION_VALIDITY_DAYS,
+    CasePriceCalculation,
     calculate_case_pricing,
     format_money,
     generate_quotation_no,
@@ -174,6 +176,118 @@ def _build_versioned_quotation_no(base_quotation_no: str, version: int) -> str:
     return f"{root_no}-v{version}"[:32]
 
 
+def _resolve_surcharge_terms(
+    *,
+    incoterms: str,
+    payload_surcharge_amount: Decimal | None,
+    payload_surcharge_note: str | None,
+    payload_surcharge_confirmed: bool | None,
+    base_requires_manual_surcharge: bool,
+    base_surcharge_amount: Decimal,
+    base_surcharge_note: str | None,
+    base_surcharge_confirmed: bool,
+) -> tuple[bool, Decimal, str | None, bool]:
+    """Resolve (requires_manual_surcharge, surcharge_amount, surcharge_note, surcharge_confirmed).
+
+    For FOB quotations (requires_manual_surcharge == False):
+    - Rejects any explicit non-zero surcharge_amount with 422 SURCHARGE_NOT_ALLOWED_FOR_FOB.
+    - Resets surcharge_amount=0.00, surcharge_note=None, surcharge_confirmed=False so reverting
+      from CIF/non-FOB back to FOB never carries stale surcharge figures or notes.
+    """
+    requires_manual_surcharge = is_non_fob_incoterms(incoterms)
+    if not requires_manual_surcharge:
+        if payload_surcharge_amount is not None and q2(payload_surcharge_amount) > Decimal("0.00"):
+            raise ValidationError(
+                f"FOB quotations ('{incoterms}') cannot carry a non-zero surcharge amount.",
+                code="SURCHARGE_NOT_ALLOWED_FOR_FOB",
+                status_code=422,
+                details={
+                    "incoterms": incoterms,
+                    "surcharge_amount": format_money(payload_surcharge_amount),
+                },
+            )
+        return False, Decimal("0.00"), None, False
+
+    surcharge_amount = (
+        q2(payload_surcharge_amount)
+        if payload_surcharge_amount is not None
+        else q2(base_surcharge_amount)
+    )
+    surcharge_note = (
+        payload_surcharge_note if payload_surcharge_note is not None else base_surcharge_note
+    )
+    if payload_surcharge_confirmed is not None:
+        surcharge_confirmed = bool(payload_surcharge_confirmed)
+    elif not base_requires_manual_surcharge:
+        # Switching from FOB to non-FOB requires explicit surcharge confirmation
+        surcharge_confirmed = False
+    else:
+        surcharge_confirmed = bool(base_surcharge_confirmed)
+    return True, surcharge_amount, surcharge_note, surcharge_confirmed
+
+
+def _quotation_matches_effective(
+    *,
+    existing: Quotation,
+    existing_items: list[QuotationItem],
+    incoterms: str,
+    port_of_loading: str,
+    port_of_discharge: str | None,
+    requires_manual_surcharge: bool,
+    surcharge_note: str | None,
+    surcharge_confirmed: bool,
+    payment_terms: str,
+    valid_until: date,
+    pricing: CasePriceCalculation,
+) -> bool:
+    """Return True if an active quotation already matches all target terms and computed pricing."""
+    if (
+        existing.incoterms != incoterms
+        or existing.port_of_loading != port_of_loading
+        or existing.port_of_discharge != port_of_discharge
+        or bool(existing.requires_manual_surcharge) != requires_manual_surcharge
+        or q2(existing.surcharge_amount) != pricing.surcharge_amount
+        or existing.surcharge_note != surcharge_note
+        or bool(existing.surcharge_confirmed) != surcharge_confirmed
+        or q2(existing.applied_markup_rate) != pricing.applied_markup_rate
+        or existing.payment_terms != payment_terms
+        or existing.valid_until != valid_until
+        or (existing.delivery_terms or "") != (pricing.delivery_lead_time_text or "")
+        or q2(existing.total_cost) != pricing.total_cost
+        or q2(existing.total_sell) != pricing.total_sell
+        or q2(existing.grand_total) != pricing.grand_total
+        or q2(existing.gross_profit) != pricing.gross_profit
+        or q2(existing.gross_margin_rate) != pricing.gross_margin_rate
+        or q2(existing.min_gross_margin_threshold) != pricing.min_gross_margin_rate
+        or bool(existing.is_below_min_margin) != pricing.is_below_min_margin
+    ):
+        return False
+
+    ordered_existing = sorted(existing_items, key=lambda row: (row.line_no, row.id))
+    if len(ordered_existing) != len(pricing.items):
+        return False
+
+    for old_item, new_line in zip(ordered_existing, pricing.items, strict=True):
+        if (
+            old_item.case_item_id != new_line.case_item_id
+            or old_item.line_no != new_line.line_no
+            or old_item.part_number != new_line.part_number
+            or old_item.product_name != new_line.product_name
+            or old_item.hs_code != new_line.hs_code
+            or old_item.origin_country != new_line.origin_country
+            or old_item.fulfillment_source != new_line.fulfillment_source
+            or old_item.quantity != new_line.quantity
+            or (old_item.unit or "EA") != new_line.unit
+            or q2(old_item.unit_cost) != new_line.unit_cost
+            or q2(old_item.unit_sell_price) != new_line.unit_sell_price
+            or q2(old_item.line_cost) != new_line.line_cost
+            or q2(old_item.line_sell) != new_line.line_sell
+            or bool(old_item.origin_mismatch_flag) != new_line.origin_mismatch_flag
+        ):
+            return False
+    return True
+
+
 @router.get("", response_model=QuotationListResponse)
 def list_quotations(
     page: int = Query(1, ge=1),
@@ -235,6 +349,7 @@ def create_quotation(
         case,
         CaseStatus.QUOTATION_PENDING_APPROVAL,
         actor_role=current_user.role,
+        is_agent=False,
     )
 
     incoterms = (payload.incoterms or case.incoterms or "FOB Busan").strip()
@@ -242,31 +357,25 @@ def create_quotation(
         payload.port_of_loading or case.port_of_loading or "Busan, Republic of Korea"
     ).strip()
     port_of_discharge = (
-        payload.port_of_discharge.strip()
+        payload.port_of_discharge.strip() or None
         if payload.port_of_discharge is not None
         else case.port_of_discharge
     )
-    requires_manual_surcharge = is_non_fob_incoterms(incoterms)
-    surcharge_amount = (
-        q2(payload.surcharge_amount)
-        if payload.surcharge_amount is not None
-        else q2(case.surcharge_amount)
+    (
+        requires_manual_surcharge,
+        surcharge_amount,
+        surcharge_note,
+        surcharge_confirmed,
+    ) = _resolve_surcharge_terms(
+        incoterms=incoterms,
+        payload_surcharge_amount=payload.surcharge_amount,
+        payload_surcharge_note=payload.surcharge_note,
+        payload_surcharge_confirmed=payload.surcharge_confirmed,
+        base_requires_manual_surcharge=bool(case.requires_manual_surcharge),
+        base_surcharge_amount=q2(case.surcharge_amount),
+        base_surcharge_note=case.surcharge_note,
+        base_surcharge_confirmed=bool(case.surcharge_confirmed),
     )
-    surcharge_note = (
-        payload.surcharge_note if payload.surcharge_note is not None else case.surcharge_note
-    )
-    if requires_manual_surcharge:
-        surcharge_confirmed = (
-            bool(payload.surcharge_confirmed)
-            if payload.surcharge_confirmed is not None
-            else bool(case.surcharge_confirmed)
-        )
-    else:
-        surcharge_confirmed = (
-            bool(payload.surcharge_confirmed)
-            if payload.surcharge_confirmed is not None
-            else True
-        )
 
     pricing = calculate_case_pricing(
         db,
@@ -275,6 +384,18 @@ def create_quotation(
         surcharge_amount_override=surcharge_amount,
     )
 
+    payment_terms = (
+        payload.payment_terms
+        or (customer.default_payment_terms if customer else None)
+        or "T/T 30 days"
+    ).strip()
+    validity_days = payload.validity_days or get_setting_int(
+        db,
+        "quotation_validity_days",
+        DEFAULT_QUOTATION_VALIDITY_DAYS,
+    )
+    valid_until = date.today() + timedelta(days=validity_days)
+
     existing_quotations = list(
         db.execute(
             select(Quotation)
@@ -282,12 +403,43 @@ def create_quotation(
             .order_by(Quotation.version.desc(), Quotation.id.desc())
         ).scalars()
     )
+    active_statuses = (
+        QuotationStatus.DRAFT.value,
+        QuotationStatus.PENDING_APPROVAL.value,
+    )
+    latest_active = next(
+        (q for q in existing_quotations if q.status in active_statuses),
+        None,
+    )
+    if latest_active is not None:
+        latest_active_items = list(
+            db.execute(
+                select(QuotationItem)
+                .where(QuotationItem.quotation_id == latest_active.id)
+                .order_by(QuotationItem.line_no.asc(), QuotationItem.id.asc())
+            ).scalars()
+        )
+        compare_valid_until = (
+            latest_active.valid_until if payload.validity_days is None else valid_until
+        )
+        if _quotation_matches_effective(
+            existing=latest_active,
+            existing_items=latest_active_items,
+            incoterms=incoterms,
+            port_of_loading=port_of_loading,
+            port_of_discharge=port_of_discharge,
+            requires_manual_surcharge=requires_manual_surcharge,
+            surcharge_note=surcharge_note,
+            surcharge_confirmed=surcharge_confirmed,
+            payment_terms=payment_terms,
+            valid_until=compare_valid_until,
+            pricing=pricing,
+        ):
+            return serialize_quotation(latest_active, latest_active_items)
+
     if existing_quotations:
         for old_q in existing_quotations:
-            if old_q.status in (
-                QuotationStatus.DRAFT.value,
-                QuotationStatus.PENDING_APPROVAL.value,
-            ):
+            if old_q.status in active_statuses:
                 old_q.status = QuotationStatus.SUPERSEDED.value
                 db.add(old_q)
         next_version = max(q.version for q in existing_quotations) + 1
@@ -298,18 +450,6 @@ def create_quotation(
     else:
         next_version = 1
         quotation_no = generate_quotation_no(db)
-
-    validity_days = payload.validity_days or get_setting_int(
-        db,
-        "quotation_validity_days",
-        DEFAULT_QUOTATION_VALIDITY_DAYS,
-    )
-    valid_until = date.today() + timedelta(days=validity_days)
-    payment_terms = (
-        payload.payment_terms
-        or (customer.default_payment_terms if customer else None)
-        or "T/T 30 days"
-    ).strip()
 
     quotation = Quotation(
         quotation_no=quotation_no,
@@ -456,24 +596,11 @@ def revise_quotation(
         case,
         CaseStatus.QUOTATION_PENDING_APPROVAL,
         actor_role=current_user.role,
+        is_agent=False,
     )
     customer = _resolve_active_customer(db, case)
 
-    # Mark old quotation (and any other active draft/pending versions on this case) SUPERSEDED
-    all_case_quotations = list(
-        db.execute(select(Quotation).where(Quotation.case_id == case.id)).scalars()
-    )
-    for existing_q in all_case_quotations:
-        if existing_q.id == old_quotation.id or existing_q.status in (
-            QuotationStatus.DRAFT.value,
-            QuotationStatus.PENDING_APPROVAL.value,
-        ):
-            existing_q.status = QuotationStatus.SUPERSEDED.value
-            db.add(existing_q)
-
-    new_version = max(q.version for q in all_case_quotations) + 1
-    new_quotation_no = _build_versioned_quotation_no(old_quotation.quotation_no, new_version)
-
+    # Compute all target effective terms & pricing BEFORE superseding old_quotation
     incoterms = (
         payload.incoterms.strip() if payload.incoterms is not None else old_quotation.incoterms
     )
@@ -483,35 +610,25 @@ def revise_quotation(
         else old_quotation.port_of_loading
     )
     port_of_discharge = (
-        payload.port_of_discharge.strip()
+        payload.port_of_discharge.strip() or None
         if payload.port_of_discharge is not None
         else old_quotation.port_of_discharge
     )
-    requires_manual_surcharge = is_non_fob_incoterms(incoterms)
-    surcharge_amount = (
-        q2(payload.surcharge_amount)
-        if payload.surcharge_amount is not None
-        else q2(old_quotation.surcharge_amount)
+    (
+        requires_manual_surcharge,
+        surcharge_amount,
+        surcharge_note,
+        surcharge_confirmed,
+    ) = _resolve_surcharge_terms(
+        incoterms=incoterms,
+        payload_surcharge_amount=payload.surcharge_amount,
+        payload_surcharge_note=payload.surcharge_note,
+        payload_surcharge_confirmed=payload.surcharge_confirmed,
+        base_requires_manual_surcharge=bool(old_quotation.requires_manual_surcharge),
+        base_surcharge_amount=q2(old_quotation.surcharge_amount),
+        base_surcharge_note=old_quotation.surcharge_note,
+        base_surcharge_confirmed=bool(old_quotation.surcharge_confirmed),
     )
-    surcharge_note = (
-        payload.surcharge_note
-        if payload.surcharge_note is not None
-        else old_quotation.surcharge_note
-    )
-    if requires_manual_surcharge:
-        if payload.surcharge_confirmed is not None:
-            surcharge_confirmed = bool(payload.surcharge_confirmed)
-        elif payload.incoterms is not None and not old_quotation.requires_manual_surcharge:
-            # Switching from FOB to non-FOB requires explicit confirmation
-            surcharge_confirmed = False
-        else:
-            surcharge_confirmed = bool(old_quotation.surcharge_confirmed)
-    else:
-        surcharge_confirmed = (
-            bool(payload.surcharge_confirmed)
-            if payload.surcharge_confirmed is not None
-            else True
-        )
 
     markup_override = (
         payload.markup_rate
@@ -528,18 +645,56 @@ def revise_quotation(
     if payload.validity_days is not None:
         valid_until = date.today() + timedelta(days=payload.validity_days)
     else:
-        default_days = get_setting_int(
-            db,
-            "quotation_validity_days",
-            DEFAULT_QUOTATION_VALIDITY_DAYS,
-        )
-        valid_until = date.today() + timedelta(days=default_days)
+        valid_until = old_quotation.valid_until
 
     payment_terms = (
         payload.payment_terms.strip()
         if payload.payment_terms is not None
         else old_quotation.payment_terms
     )
+
+    # Preserve version on no-op PATCH for active DRAFT/PENDING_APPROVAL quotations
+    # (revising a REJECTED quotation always creates a new active PENDING_APPROVAL version)
+    if old_quotation.status in (
+        QuotationStatus.DRAFT.value,
+        QuotationStatus.PENDING_APPROVAL.value,
+    ):
+        old_items = list(
+            db.execute(
+                select(QuotationItem)
+                .where(QuotationItem.quotation_id == old_quotation.id)
+                .order_by(QuotationItem.line_no.asc(), QuotationItem.id.asc())
+            ).scalars()
+        )
+        if _quotation_matches_effective(
+            existing=old_quotation,
+            existing_items=old_items,
+            incoterms=incoterms,
+            port_of_loading=port_of_loading,
+            port_of_discharge=port_of_discharge,
+            requires_manual_surcharge=requires_manual_surcharge,
+            surcharge_note=surcharge_note,
+            surcharge_confirmed=surcharge_confirmed,
+            payment_terms=payment_terms,
+            valid_until=valid_until,
+            pricing=pricing,
+        ):
+            return serialize_quotation(old_quotation, old_items)
+
+    # Mark old quotation (and any other active draft/pending versions on this case) SUPERSEDED
+    all_case_quotations = list(
+        db.execute(select(Quotation).where(Quotation.case_id == case.id)).scalars()
+    )
+    for existing_q in all_case_quotations:
+        if existing_q.id == old_quotation.id or existing_q.status in (
+            QuotationStatus.DRAFT.value,
+            QuotationStatus.PENDING_APPROVAL.value,
+        ):
+            existing_q.status = QuotationStatus.SUPERSEDED.value
+            db.add(existing_q)
+
+    new_version = max(q.version for q in all_case_quotations) + 1
+    new_quotation_no = _build_versioned_quotation_no(old_quotation.quotation_no, new_version)
 
     new_quotation = Quotation(
         quotation_no=new_quotation_no,
@@ -659,6 +814,7 @@ def approve_quotation(
         case,
         CaseStatus.APPROVED,
         actor_role=current_user.role,
+        is_agent=False,
         quotation_id=quotation.id,
     )
 
@@ -758,7 +914,9 @@ def reject_quotation(
             case,
             CaseStatus.CANCELLED,
             actor_role=current_user.role,
+            is_agent=False,
         )
+        case.previous_status = case.status
         case.status = CaseStatus.CANCELLED
         case.cancel_reason = payload.reject_reason
         case.cancelled_by = current_user.id

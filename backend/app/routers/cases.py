@@ -1053,7 +1053,7 @@ def answer_clarification(
     )
     if remaining_pending == 0 and case.status == CaseStatus.NEEDS_CLARIFICATION:
         target = get_clarification_resume_status(case.previous_status)
-        validate_case_transition(db, case, target, actor_role=current_user.role)
+        validate_case_transition(db, case, target, actor_role=current_user.role, is_agent=False)
         case.status = target
         restored_status = target.value
         db.add(case)
@@ -1127,6 +1127,7 @@ def create_supplier_rfqs(
             case,
             CaseStatus.WAITING_SUPPLIER_QUOTES,
             actor_role=current_user.role,
+            is_agent=False,
             allow_clarification_to_srfq=True,
         )
 
@@ -1485,6 +1486,7 @@ def confirm_case_order(
         case,
         CaseStatus.ORDERED,
         actor_role=current_user.role,
+        is_agent=False,
     )
 
     approved_quo = db.execute(
@@ -1543,6 +1545,7 @@ def cancel_case(
         case,
         CaseStatus.CANCELLED,
         actor_role=current_user.role,
+        is_agent=False,
     )
 
     now_utc = datetime.now(UTC)

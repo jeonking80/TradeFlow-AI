@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from datetime import date
 from decimal import Decimal
+from typing import Any
 
 import pytest
 from sqlalchemy.orm import Session
 
 from app.core.errors import ConflictError, ForbiddenError, InvalidStateTransitionError
 from app.core.state_machine import (
+    HUMAN_ONLY_TARGET_STATES,
     get_clarification_resume_status,
     validate_case_transition,
     validate_transition,
@@ -27,6 +29,7 @@ def test_standard_procurement_happy_path() -> None:
             CaseStatus.RECEIVED,
             CaseStatus.WAITING_SUPPLIER_QUOTES,
             has_pending_clarifications=False,
+            is_agent=False,
         )
         == CaseStatus.WAITING_SUPPLIER_QUOTES
     )
@@ -34,6 +37,7 @@ def test_standard_procurement_happy_path() -> None:
         validate_transition(
             CaseStatus.WAITING_SUPPLIER_QUOTES,
             CaseStatus.QUOTATION_PENDING_APPROVAL,
+            is_agent=False,
         )
         == CaseStatus.QUOTATION_PENDING_APPROVAL
     )
@@ -42,6 +46,7 @@ def test_standard_procurement_happy_path() -> None:
         validate_transition(
             CaseStatus.QUOTATION_PENDING_APPROVAL,
             CaseStatus.QUOTATION_PENDING_APPROVAL,
+            is_agent=False,
         )
         == CaseStatus.QUOTATION_PENDING_APPROVAL
     )
@@ -50,6 +55,7 @@ def test_standard_procurement_happy_path() -> None:
             CaseStatus.QUOTATION_PENDING_APPROVAL,
             CaseStatus.APPROVED,
             actor_role=UserRole.STAFF,
+            is_agent=False,
             is_below_min_margin=False,
             requires_manual_surcharge=False,
         )
@@ -60,6 +66,7 @@ def test_standard_procurement_happy_path() -> None:
             CaseStatus.APPROVED,
             CaseStatus.ORDERED,
             actor_role=UserRole.STAFF,
+            is_agent=False,
         )
         == CaseStatus.ORDERED
     )
@@ -68,6 +75,7 @@ def test_standard_procurement_happy_path() -> None:
             CaseStatus.ORDERED,
             CaseStatus.INVOICED,
             actor_role=UserRole.STAFF,
+            is_agent=False,
         )
         == CaseStatus.INVOICED
     )
@@ -81,6 +89,7 @@ def test_stock_sufficient_shortcut_is_fail_closed() -> None:
             CaseStatus.QUOTATION_PENDING_APPROVAL,
             has_pending_clarifications=False,
             all_items_in_stock=True,
+            is_agent=False,
         )
         == CaseStatus.QUOTATION_PENDING_APPROVAL
     )
@@ -92,6 +101,7 @@ def test_stock_sufficient_shortcut_is_fail_closed() -> None:
             CaseStatus.QUOTATION_PENDING_APPROVAL,
             has_pending_clarifications=False,
             all_items_in_stock=False,
+            is_agent=False,
         )
     assert exc_false.value.status_code == 409
 
@@ -101,6 +111,7 @@ def test_stock_sufficient_shortcut_is_fail_closed() -> None:
             CaseStatus.RECEIVED,
             CaseStatus.QUOTATION_PENDING_APPROVAL,
             has_pending_clarifications=False,
+            is_agent=False,
         )
     assert exc_none.value.status_code == 409
 
@@ -110,6 +121,7 @@ def test_stock_sufficient_shortcut_is_fail_closed() -> None:
             CaseStatus.RECEIVED,
             CaseStatus.QUOTATION_PENDING_APPROVAL,
             all_items_in_stock=True,
+            is_agent=False,
         )
     assert exc_clar_none.value.status_code == 409
 
@@ -118,7 +130,11 @@ def test_omitted_guards_fail_closed_across_all_guarded_transitions() -> None:
     """Omitting ANY required guard flag (None) must fail closed rather than silently passing."""
     # RECEIVED -> WAITING_SUPPLIER_QUOTES without has_pending_clarifications -> 409
     with pytest.raises(InvalidStateTransitionError) as r_srfq:
-        validate_transition(CaseStatus.RECEIVED, CaseStatus.WAITING_SUPPLIER_QUOTES)
+        validate_transition(
+            CaseStatus.RECEIVED,
+            CaseStatus.WAITING_SUPPLIER_QUOTES,
+            is_agent=False,
+        )
     assert r_srfq.value.status_code == 409
 
     # NEEDS_CLARIFICATION -> RECEIVED without has_pending_clarifications -> 409
@@ -127,6 +143,7 @@ def test_omitted_guards_fail_closed_across_all_guarded_transitions() -> None:
             CaseStatus.NEEDS_CLARIFICATION,
             CaseStatus.RECEIVED,
             previous_status=CaseStatus.RECEIVED,
+            is_agent=False,
         )
     assert c_res.value.status_code == 409
 
@@ -136,6 +153,7 @@ def test_omitted_guards_fail_closed_across_all_guarded_transitions() -> None:
             CaseStatus.QUOTATION_PENDING_APPROVAL,
             CaseStatus.APPROVED,
             actor_role=UserRole.MANAGER,
+            is_agent=False,
         )
     assert app_both.value.status_code == 409
 
@@ -145,6 +163,7 @@ def test_omitted_guards_fail_closed_across_all_guarded_transitions() -> None:
             CaseStatus.QUOTATION_PENDING_APPROVAL,
             CaseStatus.APPROVED,
             actor_role=UserRole.STAFF,
+            is_agent=False,
             requires_manual_surcharge=False,
         )
     assert app_margin.value.status_code == 409
@@ -155,6 +174,7 @@ def test_omitted_guards_fail_closed_across_all_guarded_transitions() -> None:
             CaseStatus.QUOTATION_PENDING_APPROVAL,
             CaseStatus.APPROVED,
             actor_role=UserRole.STAFF,
+            is_agent=False,
             is_below_min_margin=False,
         )
     assert app_surcharge.value.status_code == 409
@@ -165,6 +185,7 @@ def test_omitted_guards_fail_closed_across_all_guarded_transitions() -> None:
             CaseStatus.QUOTATION_PENDING_APPROVAL,
             CaseStatus.APPROVED,
             actor_role=UserRole.MANAGER,
+            is_agent=False,
             is_below_min_margin=False,
             requires_manual_surcharge=True,
         )
@@ -177,6 +198,7 @@ def test_omitted_guards_fail_closed_across_all_guarded_transitions() -> None:
             CaseStatus.ORDERED,
             CaseStatus.CANCELLED,
             actor_role=UserRole.STAFF,
+            is_agent=False,
         )
     assert ord_cancel_staff.value.status_code == 403
     assert ord_cancel_staff.value.code == "MANAGER_APPROVAL_REQUIRED"
@@ -187,6 +209,7 @@ def test_omitted_guards_fail_closed_across_all_guarded_transitions() -> None:
             CaseStatus.ORDERED,
             CaseStatus.CANCELLED,
             actor_role=UserRole.MANAGER,
+            is_agent=False,
         )
     assert ord_cancel_mgr.value.status_code == 409
 
@@ -194,7 +217,11 @@ def test_omitted_guards_fail_closed_across_all_guarded_transitions() -> None:
 def test_clarification_pause_and_resume_to_previous_status() -> None:
     # From RECEIVED -> NEEDS_CLARIFICATION -> RECEIVED
     assert (
-        validate_transition(CaseStatus.RECEIVED, CaseStatus.NEEDS_CLARIFICATION)
+        validate_transition(
+            CaseStatus.RECEIVED,
+            CaseStatus.NEEDS_CLARIFICATION,
+            is_agent=False,
+        )
         == CaseStatus.NEEDS_CLARIFICATION
     )
     assert get_clarification_resume_status(CaseStatus.RECEIVED) == CaseStatus.RECEIVED
@@ -204,13 +231,18 @@ def test_clarification_pause_and_resume_to_previous_status() -> None:
             CaseStatus.RECEIVED,
             previous_status=CaseStatus.RECEIVED,
             has_pending_clarifications=False,
+            is_agent=False,
         )
         == CaseStatus.RECEIVED
     )
 
     # From WAITING_SUPPLIER_QUOTES -> NEEDS_CLARIFICATION -> WAITING_SUPPLIER_QUOTES
     assert (
-        validate_transition(CaseStatus.WAITING_SUPPLIER_QUOTES, CaseStatus.NEEDS_CLARIFICATION)
+        validate_transition(
+            CaseStatus.WAITING_SUPPLIER_QUOTES,
+            CaseStatus.NEEDS_CLARIFICATION,
+            is_agent=False,
+        )
         == CaseStatus.NEEDS_CLARIFICATION
     )
     assert (
@@ -223,6 +255,7 @@ def test_clarification_pause_and_resume_to_previous_status() -> None:
             CaseStatus.WAITING_SUPPLIER_QUOTES,
             previous_status=CaseStatus.WAITING_SUPPLIER_QUOTES,
             has_pending_clarifications=False,
+            is_agent=False,
         )
         == CaseStatus.WAITING_SUPPLIER_QUOTES
     )
@@ -234,6 +267,7 @@ def test_clarification_pause_and_resume_to_previous_status() -> None:
             CaseStatus.RECEIVED,
             previous_status=CaseStatus.WAITING_SUPPLIER_QUOTES,
             has_pending_clarifications=False,
+            is_agent=False,
         )
     assert wrong_resume.value.status_code == 409
 
@@ -244,6 +278,7 @@ def test_clarification_pause_and_resume_to_previous_status() -> None:
             CaseStatus.RECEIVED,
             previous_status=CaseStatus.RECEIVED,
             has_pending_clarifications=True,
+            is_agent=False,
         )
     assert unresolved.value.status_code == 409
 
@@ -255,6 +290,7 @@ def test_clarification_pause_and_resume_to_previous_status() -> None:
             previous_status=CaseStatus.RECEIVED,
             has_pending_clarifications=False,
             allow_clarification_to_srfq=True,
+            is_agent=False,
         )
         == CaseStatus.WAITING_SUPPLIER_QUOTES
     )
@@ -275,6 +311,7 @@ def test_cancel_from_non_terminal_and_ordered_erp_synced_rbac_guard() -> None:
                 CaseStatus.CANCELLED,
                 actor_role=UserRole.STAFF,
                 has_erp_synced_po=False,
+                is_agent=False,
             )
             == CaseStatus.CANCELLED
         )
@@ -286,6 +323,7 @@ def test_cancel_from_non_terminal_and_ordered_erp_synced_rbac_guard() -> None:
             CaseStatus.CANCELLED,
             actor_role=UserRole.STAFF,
             has_erp_synced_po=True,
+            is_agent=False,
         )
     assert staff_cancel_err.value.status_code == 403
     assert staff_cancel_err.value.code == "MANAGER_APPROVAL_REQUIRED"
@@ -296,6 +334,7 @@ def test_cancel_from_non_terminal_and_ordered_erp_synced_rbac_guard() -> None:
             CaseStatus.CANCELLED,
             actor_role=UserRole.MANAGER,
             has_erp_synced_po=True,
+            is_agent=False,
         )
         == CaseStatus.CANCELLED
     )
@@ -308,6 +347,7 @@ def test_low_margin_surcharge_fail_closed_and_agent_guards() -> None:
             CaseStatus.QUOTATION_PENDING_APPROVAL,
             CaseStatus.APPROVED,
             actor_role=UserRole.STAFF,
+            is_agent=False,
             is_below_min_margin=True,
             requires_manual_surcharge=False,
         )
@@ -319,6 +359,7 @@ def test_low_margin_surcharge_fail_closed_and_agent_guards() -> None:
             CaseStatus.QUOTATION_PENDING_APPROVAL,
             CaseStatus.APPROVED,
             actor_role=UserRole.MANAGER,
+            is_agent=False,
             is_below_min_margin=True,
             requires_manual_surcharge=False,
         )
@@ -331,6 +372,7 @@ def test_low_margin_surcharge_fail_closed_and_agent_guards() -> None:
             CaseStatus.QUOTATION_PENDING_APPROVAL,
             CaseStatus.APPROVED,
             actor_role=UserRole.MANAGER,
+            is_agent=False,
             is_below_min_margin=False,
             requires_manual_surcharge=True,
             surcharge_confirmed=False,
@@ -344,6 +386,7 @@ def test_low_margin_surcharge_fail_closed_and_agent_guards() -> None:
             CaseStatus.QUOTATION_PENDING_APPROVAL,
             CaseStatus.APPROVED,
             actor_role=UserRole.STAFF,
+            is_agent=False,
             is_below_min_margin=False,
             requires_manual_surcharge=True,
             surcharge_confirmed=True,
@@ -364,6 +407,84 @@ def test_low_margin_surcharge_fail_closed_and_agent_guards() -> None:
         with pytest.raises(ForbiddenError) as agent_err:
             validate_transition(from_status, to_status, is_agent=True)
         assert agent_err.value.status_code == 403
+
+
+def test_is_agent_is_required_keyword_only_argument(db_session: Session) -> None:
+    """Calling validate_transition or validate_case_transition without is_agent raises TypeError."""
+    with pytest.raises(TypeError):
+        validate_transition(  # type: ignore[call-arg]
+            CaseStatus.RECEIVED,
+            CaseStatus.WAITING_SUPPLIER_QUOTES,
+            has_pending_clarifications=False,
+        )
+
+    case = RfqCase(case_no="CASE-2026-990", status=CaseStatus.RECEIVED)
+    db_session.add(case)
+    db_session.commit()
+
+    with pytest.raises(TypeError):
+        validate_case_transition(  # type: ignore[call-arg]
+            db_session,
+            case,
+            CaseStatus.WAITING_SUPPLIER_QUOTES,
+        )
+
+
+def test_human_only_transitions_require_valid_actor_role(db_session: Session) -> None:
+    """Human-only target states must reject actor_role=None and non-UserRole values with 403."""
+    valid_source_by_target: dict[CaseStatus, CaseStatus] = {
+        CaseStatus.APPROVED: CaseStatus.QUOTATION_PENDING_APPROVAL,
+        CaseStatus.ORDERED: CaseStatus.APPROVED,
+        CaseStatus.INVOICED: CaseStatus.ORDERED,
+        CaseStatus.CANCELLED: CaseStatus.RECEIVED,
+    }
+    assert set(valid_source_by_target.keys()) == set(HUMAN_ONLY_TARGET_STATES)
+
+    for target_status in HUMAN_ONLY_TARGET_STATES:
+        source_status = valid_source_by_target[target_status]
+        with pytest.raises(ForbiddenError) as none_err:
+            validate_transition(
+                source_status,
+                target_status,
+                is_agent=False,
+                actor_role=None,
+                is_below_min_margin=False,
+                requires_manual_surcharge=False,
+                has_erp_synced_po=False,
+            )
+        assert none_err.value.status_code == 403
+        assert none_err.value.code == "FORBIDDEN"
+
+        for bad_role in ("STAFF", "MANAGER", "ADMIN", 123):
+            invalid_role: Any = bad_role
+            with pytest.raises(ForbiddenError) as bad_err:
+                validate_transition(
+                    source_status,
+                    target_status,
+                    is_agent=False,
+                    actor_role=invalid_role,
+                    is_below_min_margin=False,
+                    requires_manual_surcharge=False,
+                    has_erp_synced_po=False,
+                )
+            assert bad_err.value.status_code == 403
+            assert bad_err.value.code == "FORBIDDEN"
+
+    # Also verify DB-backed validate_case_transition enforces actor_role=None -> 403
+    case = RfqCase(case_no="CASE-2026-991", status=CaseStatus.APPROVED)
+    db_session.add(case)
+    db_session.commit()
+
+    with pytest.raises(ForbiddenError) as db_err:
+        validate_case_transition(
+            db_session,
+            case,
+            CaseStatus.ORDERED,
+            is_agent=False,
+            actor_role=None,
+        )
+    assert db_err.value.status_code == 403
+    assert db_err.value.code == "FORBIDDEN"
 
 
 @pytest.mark.parametrize(
@@ -388,7 +509,12 @@ def test_illegal_and_terminal_transitions_raise_409(
     to_status: CaseStatus,
 ) -> None:
     with pytest.raises(InvalidStateTransitionError) as exc_info:
-        validate_transition(from_status, to_status, actor_role=UserRole.MANAGER)
+        validate_transition(
+            from_status,
+            to_status,
+            actor_role=UserRole.MANAGER,
+            is_agent=False,
+        )
     assert exc_info.value.status_code == 409
     assert exc_info.value.code == "INVALID_STATE_TRANSITION"
 
@@ -438,7 +564,12 @@ def test_validate_case_transition_clarifications_and_stock_shortcut(db_session: 
 
     # Empty items -> stock shortcut fails closed (409)
     with pytest.raises(InvalidStateTransitionError):
-        validate_case_transition(db_session, case, CaseStatus.QUOTATION_PENDING_APPROVAL)
+        validate_case_transition(
+            db_session,
+            case,
+            CaseStatus.QUOTATION_PENDING_APPROVAL,
+            is_agent=False,
+        )
 
     # All items INVENTORY -> stock shortcut succeeds
     item1 = RfqCaseItem(
@@ -453,7 +584,12 @@ def test_validate_case_transition_clarifications_and_stock_shortcut(db_session: 
     db_session.commit()
 
     assert (
-        validate_case_transition(db_session, case, CaseStatus.QUOTATION_PENDING_APPROVAL)
+        validate_case_transition(
+            db_session,
+            case,
+            CaseStatus.QUOTATION_PENDING_APPROVAL,
+            is_agent=False,
+        )
         == CaseStatus.QUOTATION_PENDING_APPROVAL
     )
 
@@ -468,7 +604,12 @@ def test_validate_case_transition_clarifications_and_stock_shortcut(db_session: 
     db_session.commit()
 
     with pytest.raises(InvalidStateTransitionError) as exc_open:
-        validate_case_transition(db_session, case, CaseStatus.WAITING_SUPPLIER_QUOTES)
+        validate_case_transition(
+            db_session,
+            case,
+            CaseStatus.WAITING_SUPPLIER_QUOTES,
+            is_agent=False,
+        )
     assert exc_open.value.status_code == 409
 
     # Pause to NEEDS_CLARIFICATION -> blocked from resuming while PENDING
@@ -478,7 +619,12 @@ def test_validate_case_transition_clarifications_and_stock_shortcut(db_session: 
     db_session.commit()
 
     with pytest.raises(InvalidStateTransitionError) as exc_resume_blocked:
-        validate_case_transition(db_session, case, CaseStatus.RECEIVED)
+        validate_case_transition(
+            db_session,
+            case,
+            CaseStatus.RECEIVED,
+            is_agent=False,
+        )
     assert exc_resume_blocked.value.status_code == 409
 
     # Resolve clarification -> resume to RECEIVED succeeds
@@ -486,7 +632,15 @@ def test_validate_case_transition_clarifications_and_stock_shortcut(db_session: 
     db_session.add(clar)
     db_session.commit()
 
-    assert validate_case_transition(db_session, case, CaseStatus.RECEIVED) == CaseStatus.RECEIVED
+    assert (
+        validate_case_transition(
+            db_session,
+            case,
+            CaseStatus.RECEIVED,
+            is_agent=False,
+        )
+        == CaseStatus.RECEIVED
+    )
 
     # Mixed PROCUREMENT + INVENTORY -> shortcut blocked (409)
     case.status = CaseStatus.RECEIVED
@@ -503,9 +657,19 @@ def test_validate_case_transition_clarifications_and_stock_shortcut(db_session: 
     db_session.commit()
 
     with pytest.raises(InvalidStateTransitionError):
-        validate_case_transition(db_session, case, CaseStatus.QUOTATION_PENDING_APPROVAL)
+        validate_case_transition(
+            db_session,
+            case,
+            CaseStatus.QUOTATION_PENDING_APPROVAL,
+            is_agent=False,
+        )
     assert (
-        validate_case_transition(db_session, case, CaseStatus.WAITING_SUPPLIER_QUOTES)
+        validate_case_transition(
+            db_session,
+            case,
+            CaseStatus.WAITING_SUPPLIER_QUOTES,
+            is_agent=False,
+        )
         == CaseStatus.WAITING_SUPPLIER_QUOTES
     )
 
@@ -532,6 +696,7 @@ def test_validate_case_transition_low_margin_surcharge_and_erp_synced_po(
             case,
             CaseStatus.APPROVED,
             actor_role=UserRole.MANAGER,
+            is_agent=False,
         )
     assert no_quo_err.value.status_code == 409
 
@@ -553,6 +718,7 @@ def test_validate_case_transition_low_margin_surcharge_and_erp_synced_po(
             case,
             CaseStatus.APPROVED,
             actor_role=UserRole.MANAGER,
+            is_agent=False,
         )
     assert cif_err.value.status_code == 409
     assert cif_err.value.code == "SURCHARGE_NOT_CONFIRMED"
@@ -569,6 +735,7 @@ def test_validate_case_transition_low_margin_surcharge_and_erp_synced_po(
             case,
             CaseStatus.APPROVED,
             actor_role=UserRole.STAFF,
+            is_agent=False,
         )
     assert staff_margin_err.value.status_code == 403
     assert staff_margin_err.value.code == "MANAGER_APPROVAL_REQUIRED"
@@ -579,6 +746,7 @@ def test_validate_case_transition_low_margin_surcharge_and_erp_synced_po(
             case,
             CaseStatus.APPROVED,
             actor_role=UserRole.MANAGER,
+            is_agent=False,
         )
         == CaseStatus.APPROVED
     )
@@ -601,6 +769,7 @@ def test_validate_case_transition_low_margin_surcharge_and_erp_synced_po(
             case,
             CaseStatus.APPROVED,
             actor_role=UserRole.STAFF,
+            is_agent=False,
             quotation_id=normal_quo.id,
         )
         == CaseStatus.APPROVED
@@ -612,6 +781,7 @@ def test_validate_case_transition_low_margin_surcharge_and_erp_synced_po(
             case,
             CaseStatus.APPROVED,
             actor_role=UserRole.STAFF,
+            is_agent=False,
             quotation_id=low_margin_quo.id,
         )
 
@@ -639,6 +809,7 @@ def test_validate_case_transition_low_margin_surcharge_and_erp_synced_po(
             case,
             CaseStatus.CANCELLED,
             actor_role=UserRole.STAFF,
+            is_agent=False,
         )
         == CaseStatus.CANCELLED
     )
@@ -654,6 +825,7 @@ def test_validate_case_transition_low_margin_surcharge_and_erp_synced_po(
             case,
             CaseStatus.CANCELLED,
             actor_role=UserRole.STAFF,
+            is_agent=False,
         )
     assert staff_po_cancel.value.status_code == 403
     assert staff_po_cancel.value.code == "MANAGER_APPROVAL_REQUIRED"
@@ -664,7 +836,7 @@ def test_validate_case_transition_low_margin_surcharge_and_erp_synced_po(
             case,
             CaseStatus.CANCELLED,
             actor_role=UserRole.MANAGER,
+            is_agent=False,
         )
         == CaseStatus.CANCELLED
     )
-

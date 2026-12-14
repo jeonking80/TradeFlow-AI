@@ -102,10 +102,10 @@ def validate_transition(
     current_status: CaseStatus,
     target_status: CaseStatus,
     *,
+    is_agent: bool,
     case_id: int | None = None,
     previous_status: CaseStatus | None = None,
     actor_role: UserRole | None = None,
-    is_agent: bool = False,
     has_pending_clarifications: bool | None = None,
     all_items_in_stock: bool | None = None,
     has_erp_synced_po: bool | None = None,
@@ -145,13 +145,20 @@ def validate_transition(
             details=base_details,
         )
 
-    # 2. AI Agent cannot perform human-only confirmations/approvals/cancellations
-    if is_agent and target_status in HUMAN_ONLY_TARGET_STATES:
-        raise ForbiddenError(
-            f"AI Agent is not allowed to transition a case to '{target_status.value}'.",
-            code="FORBIDDEN",
-            details=base_details,
-        )
+    # 2. Human-only targets forbid AI Agent AND require a valid human UserRole
+    if target_status in HUMAN_ONLY_TARGET_STATES:
+        if is_agent:
+            raise ForbiddenError(
+                f"AI Agent is not allowed to transition a case to '{target_status.value}'.",
+                code="FORBIDDEN",
+                details=base_details,
+            )
+        if not isinstance(actor_role, UserRole):
+            raise ForbiddenError(
+                "A human actor_role is required for human-only state transitions.",
+                code="FORBIDDEN",
+                details=base_details,
+            )
 
     # 3. Structural state graph check
     if not can_transition(current_status, target_status):
@@ -300,8 +307,8 @@ def validate_case_transition(
     case: RfqCase,
     target_status: CaseStatus,
     *,
+    is_agent: bool,
     actor_role: UserRole | None = None,
-    is_agent: bool = False,
     quotation_id: int | None = None,
     allow_clarification_to_srfq: bool = False,
 ) -> CaseStatus:

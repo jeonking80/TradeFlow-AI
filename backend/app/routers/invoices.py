@@ -170,6 +170,7 @@ def create_invoice(
         case,
         CaseStatus.INVOICED,
         actor_role=current_user.role,
+        is_agent=False,
     )
 
     existing_invoice = db.execute(
