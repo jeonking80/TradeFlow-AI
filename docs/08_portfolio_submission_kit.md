@@ -161,12 +161,14 @@ B2B 제조·부품 수출 영업 현장에서는 해외 고객의 비정형 영�
 | [`docs/images/04_knowledge_rag.png`](images/04_knowledge_rag.png) | AI 지식 검색 | 5종 사내 규정 벡터 색인 목록, 출처·페이지 인용, 환각 차단 |
 | [`docs/images/05_system_erp.png`](images/05_system_erp.png) | 시스템 · ERP 연동 | 모의 ERP 연결 상태, UUID `Idempotency-Key` 감사 로그, 재시도 복구 |
 
-### 4.4 시연 영상 녹화·첨부 최종 체크리스트
+### 4.4 9단계 전체 라이브 시연 영상 및 제출 체크리스트
 
-제출 직전 아래 5단계를 순서대로 완료하면 포트폴리오 제출 패키지가 최종 완성됩니다.
+- **시연 영상 (3분 50초 · 1440×900 · 한국어 AI 내레이션 & 자막)**: [TradeFlow_AI_Demo_9Steps.mp4 (Google Drive 공개 링크)](https://drive.google.com/file/d/1AE4ENLVjhU9wE1WrPfcELbJ_vzBJ5BKd/view?usp=sharing)
 
-- [ ] **1. 시연 환경 초기화**: `ERP_SIMULATION_ENABLED=true docker compose up -d` 기동 후 `docker compose exec backend python /app/scripts/reset_demo.py`로 깨끗한 시연 상태와 5종 사내 규정 색인 확인 (실제 API 키는 `.env`에만 두고 화면에 노출 금지).
-- [ ] **2. 2개 브라우저 창 사전 로그인**: 일반 창(`STAFF`: `staff@tradeflow.local`) + 시크릿 창(`MANAGER`: `manager@tradeflow.local`)을 미리 열어 권한 전환 시간을 0초로 단축.
-- [ ] **3. 9단계 리허설 녹화 (목표 4분 30초)**: [`docs/07_demo_rehearsal_guide.md`](07_demo_rehearsal_guide.md) 타임라인에 따라 Step 1(드롭존 중복 차단) → Step 9(모의 ERP 503 장애 주입·재시도 복구 및 대시보드 KPI)까지 `1080p` 원테이크 녹화.
-- [ ] **4. 영상 업로드 및 `README.md` 링크 교체**: YouTube(일부 공개) 또는 Loom/Vimeo 업로드 후 [`README.md`](../README.md) 상단의 `[시연 영상 링크 (업로드 후 교체 예정)](#)` 플레이스홀더를 실제 URL로 교체.
-- [ ] **5. 최종 보안 점검**: 제출·Push 직전 `backend/.venv/bin/python scripts/scan_git_secrets.py` 실행하여 종료 코드 `0`(탐지 `0건`) 확인.
+제출용 최종 점검 현황:
+
+- [x] **1. 시연 환경 초기화 및 5종 사내 규정 실색인 검증 완료**
+- [x] **2. 담당자(`STAFF`) · 부서장(`MANAGER`) 권한 전환 및 RBAC 예외 승인 시연 완료**
+- [x] **3. 9단계 전체 라이브 시연 영상 제작 완료 (`TradeFlow_AI_Demo_9Steps.mp4`, 3분 50초, 한국어 AI 내레이션 + 자막)**
+- [x] **4. Google Drive 공개 링크 전환 및 [`README.md`](../README.md) 상단 시연 영상 링크 연결 완료**
+- [x] **5. 최종 보안 점검 완료 (`scripts/scan_git_secrets.py` 탐지 `0건`)**

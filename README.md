@@ -4,7 +4,7 @@
 
 해외 선박 부품 B2B 영업 현장에서는 비정형 영문 견적 요청서(RFQ) 접수부터 재고·공급업체 단가 비교, 마진 검증, 견적서·발주서·상업송장 작성, 사내 규정 검색, ERP 발주 등록까지 반복적인 수작업으로 인한 리드타임 지연과 휴먼 에러가 빈번히 발생합니다. **TradeFlow AI**는 **AI 추론 계층(문서 추출·RAG·Agent)**, **결정론적 서버 계산 계층(Python `Decimal`)**, **권한 기반 사람 승인 계층(Human-in-the-Loop + RBAC)**을 엄격히 분리해 End-to-End 무역·수출 영업 업무를 안전하게 자동화한 풀스택 AI 업무 플랫폼입니다.
 
-> 🎬 **3~5분 전체 시연 영상**: [시연 영상 링크 (업로드 후 교체 예정)](#)
+> 🎬 **9단계 전체 라이브 시연 영상 (3분 50초 · 한국어 AI 내레이션 & 자막)**: [TradeFlow AI 시연 영상 바로 보기 (Google Drive)](https://drive.google.com/file/d/1AE4ENLVjhU9wE1WrPfcELbJ_vzBJ5BKd/view?usp=sharing)
 
 ### 핵심 설계 3줄 요약
 
