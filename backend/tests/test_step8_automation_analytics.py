@@ -585,8 +585,8 @@ def test_local_inbox_scan_and_second_scan_deduplication(
     )
     # Corrupt PDF to verify inbox/failed/ move + retry workflow
     (inbox_dir / "broken_rfq.pdf").write_bytes(b"NOT-A-VALID-PDF")
-    # Non-supported file should be ignored by scanner
-    (inbox_dir / "ignore_me.md").write_text("# readme", encoding="utf-8")
+    # Hidden file (e.g., .gitkeep) must be ignored by scanner
+    (inbox_dir / ".gitkeep").write_text("", encoding="utf-8")
 
     # When automation rules.enabled is False, scan_local_inbox skips cleanly with 0 files
     disable_resp = client.patch(
@@ -679,6 +679,63 @@ def test_local_inbox_scan_and_second_scan_deduplication(
     assert retry_resp.json()["status"] == "SUCCEEDED"
     assert retry_resp.json()["document_id"] is not None
     assert retry_resp.json()["case_id"] is not None
+
+
+def test_local_inbox_scan_fails_and_moves_unsupported_files(
+    step8_env: tuple[TestClient, Session, Path],
+    staff_token: str,
+) -> None:
+    """Unsupported files (.exe, .zip) in inbox/ create FAILED jobs and move to inbox/failed/."""
+    client, db, tmp_path = step8_env
+    inbox_dir = tmp_path / "inbox"
+    sub_dir = inbox_dir / "customer_rfq"
+    sub_dir.mkdir(parents=True, exist_ok=True)
+
+    (inbox_dir / ".gitkeep").write_text("", encoding="utf-8")
+    (inbox_dir / "payload.exe").write_bytes(b"MZ-binary")
+    (sub_dir / "bundle.zip").write_bytes(b"PK\x03\x04zipdata")
+
+    scan1 = client.post(
+        "/api/v1/automation/scan-inbox",
+        headers=_auth_header(staff_token),
+    )
+    assert scan1.status_code == 200, scan1.text
+    body1 = scan1.json()
+    assert body1["scanned_files"] == 2
+    assert body1["succeeded_count"] == 0
+    assert body1["skipped_duplicate_count"] == 0
+    assert body1["failed_count"] == 2
+    assert len(body1["jobs"]) == 2
+
+    failed_dir = (inbox_dir / "failed").resolve()
+    assert (inbox_dir / ".gitkeep").is_file()
+    assert not (inbox_dir / "payload.exe").exists()
+    assert not (sub_dir / "bundle.zip").exists()
+    assert (failed_dir / "payload.exe").is_file()
+    assert (failed_dir / "bundle.zip").is_file()
+
+    for job_summary in body1["jobs"]:
+        assert job_summary["status"] == "FAILED"
+        assert "UNSUPPORTED_FILE_TYPE" in job_summary["message"]
+        job_row = db.execute(
+            select(AutomationJob).where(AutomationJob.id == job_summary["job_id"])
+        ).scalar_one()
+        assert job_row.status == "FAILED"
+        assert job_row.error_message is not None
+        assert "UNSUPPORTED_FILE_TYPE" in job_row.error_message
+        assert job_row.watched_file_path is not None
+        assert Path(job_row.watched_file_path).parent == failed_dir
+
+    # Subsequent scan must find 0 remaining files
+    scan2 = client.post(
+        "/api/v1/automation/scan-inbox",
+        headers=_auth_header(staff_token),
+    )
+    assert scan2.status_code == 200, scan2.text
+    body2 = scan2.json()
+    assert body2["scanned_files"] == 0
+    assert body2["failed_count"] == 0
+    assert body2["jobs"] == []
 
 
 def test_dropzone_skips_auto_agent_on_uncertain_ocr_or_prompt_injection(

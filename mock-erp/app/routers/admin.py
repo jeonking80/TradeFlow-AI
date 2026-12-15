@@ -22,6 +22,18 @@ router = APIRouter(
     dependencies=[Depends(verify_erp_api_key)],
 )
 
+SUPPORTED_FAULT_ENDPOINTS: frozenset[str] = frozenset(
+    {
+        "POST /ERP/V1/PURCHASE-ORDERS",
+        "POST /ERP/V1/INVENTORY/RESERVE",
+    }
+)
+
+
+def normalize_fault_endpoint(raw: str) -> str:
+    """Normalize a target endpoint string by collapsing spaces and uppercasing."""
+    return " ".join(raw.strip().split()).upper()
+
 
 def _require_simulation_enabled(settings: Settings) -> None:
     if not settings.erp_simulation_enabled:
@@ -121,9 +133,26 @@ def configure_fault_injection(
 ) -> FaultInjectionStatusResponse:
     """Arm or clear a stateful in-memory fault injection rule (fail_next_n=0 clears)."""
     _require_simulation_enabled(settings)
+    normalized_endpoint = normalize_fault_endpoint(payload.target_endpoint)
+    if normalized_endpoint not in SUPPORTED_FAULT_ENDPOINTS:
+        supported = sorted(SUPPORTED_FAULT_ENDPOINTS)
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "UNSUPPORTED_FAULT_ENDPOINT",
+                "message": (
+                    f"Unsupported fault injection target endpoint '{normalized_endpoint}'. "
+                    f"Supported endpoints: {', '.join(supported)}."
+                ),
+                "details": {
+                    "target_endpoint": normalized_endpoint,
+                    "supported_endpoints": supported,
+                },
+            },
+        )
     fault_injector.configure(
         enabled=True,
-        target_endpoint=payload.target_endpoint,
+        target_endpoint=normalized_endpoint,
         fail_next_n=payload.fail_next_n,
         status_code=payload.status_code,
         delay_seconds=payload.delay_seconds,

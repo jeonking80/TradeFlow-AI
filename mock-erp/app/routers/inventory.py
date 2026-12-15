@@ -2,13 +2,15 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.auth import verify_erp_api_key
+from app.config import Settings, get_settings
 from app.db import get_db
 from app.models import ErpInventory, ErpProduct
+from app.routers.admin import maybe_trigger_simulated_fault
 from app.schemas import (
     InventoryItem,
     InventoryListResponse,
@@ -85,8 +87,18 @@ def list_inventory(
 def reserve_inventory(
     payload: InventoryReserveRequest,
     db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    x_erp_simulate_failure: Annotated[
+        str | None,
+        Header(alias="X-ERP-Simulate-Failure"),
+    ] = None,
 ) -> InventoryReserveResponse:
     """Atomically reserve inventory quantities (FOR UPDATE on PostgreSQL; 409 if insufficient)."""
+    maybe_trigger_simulated_fault(
+        "POST /erp/v1/inventory/reserve",
+        simulate_header=x_erp_simulate_failure,
+        settings=settings,
+    )
     aggregated = _aggregate_requested_quantities(payload)
     use_for_update = db.get_bind().dialect.name == "postgresql"
 

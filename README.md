@@ -104,11 +104,16 @@ backend/.venv/bin/python scripts/reset_demo.py
 TradeFlow AI는 외부 LLM/임베딩 API 연동 환경에서 기업 민감정보(PII, 기밀 문서, API 키) 유출을 방지하고 감사 추적성을 확보하기 위해 아래 5단계 보안 정책(S1–S5)을 적용합니다.
 
 ### S1. 유료 티어(Paid-Tier) Gemini API 키 및 기업용 Vertex AI 전환 정책
-- **유료 티어 키 필수 (Zero Training Guarantee)**: 운영 환경에서는 Google AI Studio 무료 티어 키 사용을 금지하며, 프롬프트·임베딩 데이터가 Google 모델 학습에 사용되지 않는 **유료(Paid-Tier) Gemini API 키** 사용을 원칙으로 합니다.
-- **Vertex AI 엔터프라이즈 옵션**: 데이터 거버넌스·VPC-SC·리전 데이터 상주(Data Residency) 요건이 엄격한 프로덕션 환경에서는 Google Cloud **Vertex AI Gemini 엔드포인트**로 전환하여 서비스 계정(IAM) 기반 인증 및 감사 로그 연동을 권장합니다.
+- **유료 티어 키 필수**: 운영 환경에서는 Google AI Studio 무료 티어 키 사용을 금지하며, **유료(Paid-Tier) Gemini API 키** 사용을 원칙으로 합니다. Google AI Studio 유료 티어에서 처리되는 프롬프트·임베딩 데이터는 Google 모델 학습에 사용되지 않으나, Google 정책상 악용 탐지(abuse monitoring) 목적의 로그가 일정 기간 보관될 수 있습니다.
+- **Vertex AI 엔터프라이즈 전환 권장**: 엄격한 무보관(Zero Data Retention), VPC Service Controls(VPC-SC), 데이터 주권 및 리전 상주(Data Residency) 요건이 필요한 프로덕션 환경에서는 Google Cloud **Vertex AI Gemini 엔드포인트**로 전환하여 서비스 계정(IAM) 기반 인증 및 기업용 감사 로그 연동을 적용하는 것을 권장합니다.
 
 ### S2. 외부 LLM/임베딩 전송 전 결정론적 가역 PII 마스킹 (`llm_pii_masking_enabled`)
-- **사전 마스킹 & 가역 복원 (`backend/app/services/pii_masking.py`)**: 외부 Gemini 호출 3개 지점(① 문서 구조화 추출 `extraction_service`, ② AI Agent 대화·도구 결과 `agent_service`, ③ RAG 문서 임베딩·질의 임베딩·근거 답변 생성 `rag_service`) 모두 전송 직전에 **이메일(`[EMAIL_N]`)**, **계좌번호/IBAN(`[ACCOUNT_N]`)**, **전화/팩스번호(`[PHONE_N]`)** 를 결정론적 플레이스홀더로 치환합니다.
+- **사전 마스킹 & 가역 복원 (`backend/app/services/pii_masking.py`)**: 외부 Gemini 호출 3개 지점(① 문서 구조화 추출 `extraction_service`, ② AI Agent 대화·도구 결과 `agent_service`, ③ RAG 문서 임베딩·질의 임베딩·근거 답변 생성 `rag_service`) 모두 전송 직전에 아래 4종 PII를 결정론적 플레이스홀더로 치환합니다:
+  - **이메일** (`[EMAIL_N]`)
+  - **계좌번호 / IBAN** (`[ACCOUNT_N]`)
+  - **전화 / 팩스번호** (`[PHONE_N]`, 국내·국제 번호 및 구분자 유무 포함)
+  - **주민등록번호** (`[RRN_N]`)
+- **마스킹 범위 경계**: *참고: 개인 이름·회사명·주소는 본 정규식 기반 마스킹 대상에 포함되지 않습니다.*
 - **무역 코드 오탐 방지**: HS 코드(`8413.60`), 부품번호(`HP-200`, `MP-900`), 날짜(`2026-12-14`), 문서번호(`RFQ-2026-001`), 금액(`3,800.00`) 등은 마스킹 대상에서 제외하여 업무 정확도를 보존합니다.
 - **응답·도구 인자 자동 복원**: 외부 LLM은 마스킹된 토큰만 수신하며, 파싱된 추출 결과(`contact_email`), Agent 도구 실행 인자 및 요약 메시지, RAG 생성 답변은 내부 DB 저장·응답 직전에 원문으로 복원됩니다.
 - **중앙 제어 설정**: `system_settings.llm_pii_masking_enabled` (기본값 `true`, 환경변수 `LLM_PII_MASKING_ENABLED`)를 통해 `MANAGER` 권한으로 런타임 제어가 가능합니다.
@@ -139,6 +144,39 @@ TradeFlow AI는 외부 LLM/임베딩 API 연동 환경에서 기업 민감정보
 
 ---
 
+## Production Deployment (운영 배포 가이드)
+
+운영 환경 배포에는 개발용 `docker-compose.yml` 대신 보안 가드가 강제된 `docker-compose.prod.yml`을 사용합니다.
+
+### 1. 프로덕션 기동 보안 가드 (`APP_ENV=production`)
+- **Fail-Fast 시크릿·설정 검증**: `APP_ENV=production`으로 기동할 때 아래 위험 설정이 하나라도 감지되면 애플리케이션이 즉시 기동을 중단합니다:
+  - 기본 개발 시크릿 또는 길이가 부족한 약한 `JWT_SECRET_KEY` / `ERP_API_KEY`
+  - 개발 기본 DB 비밀번호(`tradeflow_dev_pw` 등)
+  - `ERP_SIMULATION_ENABLED=true` (운영 환경 장애 주입 훅 활성화 금지)
+  - 와일드카드 CORS 설정(`CORS_ORIGINS=*`)
+- **기본 데모 계정 자동 시드 차단**: `APP_ENV=production`에서는 기본 데모 계정(`staff@tradeflow.local`, `manager@tradeflow.local`)이 자동 생성되지 않습니다. 운영 초기 계정은 별도 프로비저닝 절차로 생성해야 합니다.
+
+### 2. 주요 운영 플래그 기본값
+- **`ERP_SIMULATION_ENABLED` (기본값 `false`)**: 보안 강화를 위해 기본값이 `false`로 변경되었습니다. 로컬 환경에서 모의 ERP 장애·재시도 복구 시연이 필요할 때만 아래와 같이 명시적으로 활성화하세요:
+  ```bash
+  ERP_SIMULATION_ENABLED=true docker compose up -d
+  ```
+- **`NEXT_PUBLIC_DEMO_QUICK_LOGIN` (빌드 타임 플래그)**: 로그인 화면의 데모 계정 빠른 입력 버튼 노출을 제어합니다. 프로덕션 빌드(`docker-compose.prod.yml` 및 Dockerfile 기본값)에서는 `false`로 비활성화되며, 로컬 개발(`docker-compose.yml`)에서만 `true`로 활성화됩니다.
+
+### 3. 운영 배포 실행 예시 (`docker-compose.prod.yml`)
+`docker-compose.prod.yml`은 PostgreSQL(`db`) 및 Mock ERP(`mock-erp`) 포트를 호스트 외부에 노출하지 않고 내부 Docker 네트워크(`tradeflow_net`)로만 격리하며, 필수 환경변수(`POSTGRES_PASSWORD`, `JWT_SECRET_KEY`, `ERP_API_KEY`, `GEMINI_API_KEY`, `CORS_ORIGINS`, `NEXT_PUBLIC_API_BASE_URL` 등)가 누락되면 Compose 기동 시점에 즉시 오류로 차단합니다.
+
+```bash
+# 1. 운영 환경변수 파일 작성 (고엔트로피 난수 키 및 운영 도메인 Origin 설정, Git 커밋 금지)
+cp .env.example .env.prod
+# .env.prod 내 POSTGRES_PASSWORD, JWT_SECRET_KEY, ERP_API_KEY, GEMINI_API_KEY, CORS_ORIGINS, NEXT_PUBLIC_API_BASE_URL 설정
+
+# 2. 운영 스택 빌드 및 기동 (db·mock-erp 포트 외부 미노출, APP_ENV=production 적용)
+docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --build
+```
+
+---
+
 ## Documentation
 
 - [00. 프로젝트 기획서 (`docs/00_proposal.md`)](docs/00_proposal.md)
@@ -146,3 +184,6 @@ TradeFlow AI는 외부 LLM/임베딩 API 연동 환경에서 기업 민감정보
 - [02. 데이터베이스 설계서 (`docs/02_database_design.md`)](docs/02_database_design.md)
 - [03. API 명세서 (`docs/03_api_specification.md`)](docs/03_api_specification.md)
 - [04. UI 및 시스템 아키텍처 설계서 (`docs/04_ui_and_architecture_spec.md`)](docs/04_ui_and_architecture_spec.md)
+- [05. STEP 9 통합 테스트 및 보안 점검 결과서 (`docs/05_step9_qa_report.md`)](docs/05_step9_qa_report.md)
+- [06. 운영·사용자 매뉴얼 (`docs/06_user_manual.md`)](docs/06_user_manual.md)
+- [07. 3~5분 면접·포트폴리오 9단계 시연 리허설 가이드 (`docs/07_demo_rehearsal_guide.md`)](docs/07_demo_rehearsal_guide.md)

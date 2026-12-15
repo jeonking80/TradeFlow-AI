@@ -1,0 +1,139 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    container_name: tradeflow-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-tradeflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: tradeflow
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./infra/postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-tradeflow} -d tradeflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 10s
+    networks:
+      - tradeflow_net
+
+  mock-erp:
+    build:
+      context: ./mock-erp
+      dockerfile: Dockerfile
+    container_name: tradeflow-mock-erp
+    restart: unless-stopped
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8001"]
+    environment:
+      APP_ENV: production
+      MOCK_ERP_DB_URL: ${MOCK_ERP_DB_URL:-postgresql+psycopg://${POSTGRES_USER:-tradeflow}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@db:5432/mock_erp}
+      ERP_API_KEY: ${ERP_API_KEY:?ERP_API_KEY is required}
+      ERP_SIMULATION_ENABLED: "false"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/erp/v1/health', timeout=3)"
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - tradeflow_net
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: tradeflow-backend
+    restart: unless-stopped
+    entrypoint:
+      - /bin/sh
+      - -c
+      - "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port 8000"
+    environment:
+      APP_ENV: production
+      TRADEFLOW_DB_URL: ${TRADEFLOW_DB_URL:-postgresql+psycopg://${POSTGRES_USER:-tradeflow}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@db:5432/tradeflow}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?JWT_SECRET_KEY is required}
+      JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-480}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:?GEMINI_API_KEY is required}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
+      GEMINI_EMBEDDING_MODEL: ${GEMINI_EMBEDDING_MODEL:-gemini-embedding-2}
+      GEMINI_EMBEDDING_DIM: ${GEMINI_EMBEDDING_DIM:-768}
+      LLM_PII_MASKING_ENABLED: "true"
+      ERP_BASE_URL: ${ERP_BASE_URL:-http://mock-erp:8001}
+      ERP_API_KEY: ${ERP_API_KEY:?ERP_API_KEY is required}
+      ERP_SIMULATION_ENABLED: "false"
+      CORS_ORIGINS: ${CORS_ORIGINS:?CORS_ORIGINS is required}
+      STORAGE_DIR: ${STORAGE_DIR:-/app/uploads}
+    ports:
+      - "8000:8000"
+    volumes:
+      - uploads:/app/uploads
+    depends_on:
+      db:
+        condition: service_healthy
+      mock-erp:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)"
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - tradeflow_net
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:?NEXT_PUBLIC_API_BASE_URL is required}
+        NEXT_PUBLIC_DEMO_QUICK_LOGIN: "false"
+    container_name: tradeflow-frontend
+    restart: unless-stopped
+    environment:
+      NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:?NEXT_PUBLIC_API_BASE_URL is required}
+      NEXT_PUBLIC_DEMO_QUICK_LOGIN: "false"
+    ports:
+      - "3000:3000"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:3000/login').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - tradeflow_net
+
+volumes:
+  pgdata:
+  uploads:
+
+networks:
+  tradeflow_net:
+    driver: bridge

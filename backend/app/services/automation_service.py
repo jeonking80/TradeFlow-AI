@@ -1267,8 +1267,6 @@ def scan_local_inbox(
         for entry in sorted(directory.iterdir(), key=lambda p: p.name.lower()):
             if not entry.is_file() or entry.name.startswith("."):
                 continue
-            if entry.suffix.lower() not in AUTOMATION_ALLOWED_EXTENSIONS:
-                continue
             resolved_entry = entry.resolve()
             if not resolved_entry.is_relative_to(cfg.resolved_storage_dir.resolve()):
                 continue
@@ -1285,15 +1283,15 @@ def scan_local_inbox(
     failed_dir = (inbox_dir / "failed").resolve()
 
     for file_path in candidate_files:
-        safe_name, _ext, resolved_mime = validate_automation_filename(file_path.name)
         try:
+            safe_name, _ext, resolved_mime = validate_automation_filename(file_path.name)
             content, sha256_hex, _size_bytes = _read_and_hash_disk_file(
                 file_path,
                 safe_name=safe_name,
                 settings=cfg,
             )
         except AppError as exc:
-            # Record failed job for empty or oversized file and move out of inbox/ to failed/
+            # Record failed job for unsupported/empty/oversized file and move out of inbox/
             now_utc = datetime.now(UTC)
             err_msg = _sanitize_error_message(exc)
             moved_failed_path = _move_scanned_file(file_path, failed_dir, settings=cfg)
@@ -1305,7 +1303,11 @@ def scan_local_inbox(
                 attempt_count=1,
                 error_message=err_msg,
                 result_summary=json.dumps(
-                    {"file_name": file_path.name, "error": err_msg},
+                    {
+                        "file_name": file_path.name,
+                        "error_code": exc.code,
+                        "error": err_msg,
+                    },
                     ensure_ascii=False,
                 ),
                 started_at=now_utc,

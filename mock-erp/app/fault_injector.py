@@ -30,7 +30,7 @@ class FaultInjector:
     ) -> FaultRule | None:
         if not enabled:
             return None
-        key = target_endpoint.strip().upper()
+        key = " ".join(target_endpoint.strip().split()).upper()
         with self._lock:
             if fail_next_n <= 0:
                 self._rules.pop(key, None)
@@ -63,7 +63,7 @@ class FaultInjector:
             if normalized == "timeout":
                 return (504, 3.0)
 
-        key = f"{method.upper()} {path}".strip().upper()
+        key = " ".join(f"{method} {path}".strip().split()).upper()
         with self._lock:
             rule = self._rules.get(key)
             if rule is None or rule.remaining_failures <= 0:

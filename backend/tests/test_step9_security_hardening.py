@@ -245,6 +245,93 @@ def test_pii_mask_and_restore_in_nested_structures() -> None:
     assert restored == payload
 
 
+def test_pii_masker_masks_rrn_compact_phones_and_no_plus_intl_phones() -> None:
+    sample = (
+        "대표자 주민등록번호: 800101-1234567 / 공동대표: 950725-2345678 / 재확인: 800101-1234567\n"
+        "국내 휴대폰(붙여쓰기): 01012345678, 구번호 0119876543\n"
+        "국제전화(+ 붙여쓰기): +6561234567, +821012345678, +14155550199\n"
+        "국제전화(+ 생략): 82-51-000-0101, 82-10-1234-5678, 65-6123-4567, "
+        "1-415-555-0199, 44-20-7946-0958, 81-3-1234-5678.\n"
+        "계좌번호 유지 확인: 110-123-456789 | 1002-123-456789 | 123-45-678901 | 301-1234-5678-91"
+    )
+    masker = PiiMasker()
+    res = masker.mask_text_with_stats(sample)
+
+    # All 4 new PII types + bank accounts must be absent from masked output
+    for raw in (
+        "800101-1234567",
+        "950725-2345678",
+        "01012345678",
+        "0119876543",
+        "+6561234567",
+        "+821012345678",
+        "+14155550199",
+        "82-51-000-0101",
+        "82-10-1234-5678",
+        "65-6123-4567",
+        "1-415-555-0199",
+        "44-20-7946-0958",
+        "81-3-1234-5678",
+        "110-123-456789",
+        "1002-123-456789",
+        "123-45-678901",
+        "301-1234-5678-91",
+    ):
+        assert raw not in res.masked_text
+
+    # RRNs must map to [RRN_N] (never [ACCOUNT_N]), with deterministic dedup
+    assert res.masked_text.count("[RRN_1]") == 2
+    assert res.token_map["[RRN_1]"] == "800101-1234567"
+    assert res.token_map["[RRN_2]"] == "950725-2345678"
+
+    # All 11 distinct phone numbers must map to [PHONE_N]
+    phone_values = {v for k, v in res.token_map.items() if k.startswith("[PHONE_")}
+    assert phone_values == {
+        "01012345678",
+        "0119876543",
+        "+6561234567",
+        "+821012345678",
+        "+14155550199",
+        "82-51-000-0101",
+        "82-10-1234-5678",
+        "65-6123-4567",
+        "1-415-555-0199",
+        "44-20-7946-0958",
+        "81-3-1234-5678",
+    }
+
+    # Korean bank accounts must STILL map to [ACCOUNT_N], NOT [PHONE_N] or [RRN_N]
+    account_values = {v for k, v in res.token_map.items() if k.startswith("[ACCOUNT_")}
+    assert account_values == {
+        "110-123-456789",
+        "1002-123-456789",
+        "123-45-678901",
+        "301-1234-5678-91",
+    }
+
+    # Trailing sentence period after 81-3-1234-5678 must be preserved
+    assert "[PHONE_11].\n" in res.masked_text or "].\n" in res.masked_text
+
+    # Lossless round-trip restoration
+    assert masker.restore_text(res.masked_text) == sample
+    assert restore_pii(res.masked_text, res.token_map) == sample
+
+
+def test_pii_masker_zero_false_positives_on_uuids_trade_codes_dates_and_money() -> None:
+    safe_text = (
+        "Idempotency-Key: 550e8400-e29b-41d4-a716-446655440000\n"
+        "Numeric-UUID: 12345678-1234-4123-8123-123456789012\n"
+        "RFQ: RFQ-2026-001 | Case: CASE-2026-001 | Date: 2026-12-14\n"
+        "Parts: HP-200, MP-900, HP-200A-KIT | HS: 8413.60, 9026.20, 8413.60.9000\n"
+        "Amounts: $3,800.00 | USD 1,250,000.00 | Unit 82.50 100 200\n"
+        "Invalid RRN month/day: 991399-1234567 | Invalid RRN gender: 800101-9234567"
+    )
+    res = mask_pii(safe_text)
+    assert res.redaction_count == 0
+    assert res.token_map == {}
+    assert res.masked_text == safe_text
+
+
 # ---------------------------------------------------------------------------
 # 2. S2 Integration #1 — extraction_service.py (GeminiStructuredExtractor)
 # ---------------------------------------------------------------------------

@@ -5,12 +5,14 @@ Run via: python -m app.seed
 """
 
 import logging
+import os
 from datetime import date
 from decimal import Decimal
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.config import get_settings
 from app.db import SessionLocal, init_db
 from app.models import (
     ErpInventory,
@@ -160,6 +162,14 @@ SEED_PRODUCT_SUPPLIERS: list[dict[str, object]] = [
 
 def seed_mock_erp(db: Session) -> dict[str, int]:
     """Idempotently seed products, inventory, suppliers, mappings, and baseline price history."""
+    if (
+        get_settings().app_env == "production"
+        and os.getenv("ALLOW_PROD_DEMO_SEED", "").strip().lower() != "true"
+    ):
+        raise RuntimeError(
+            "Refusing to seed default demo data in production environment."
+        )
+
     products_by_part: dict[str, ErpProduct] = {}
     suppliers_by_code: dict[str, ErpSupplier] = {}
 

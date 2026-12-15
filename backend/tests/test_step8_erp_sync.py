@@ -69,7 +69,7 @@ class StatefulMockErpHarness:
         self._po_seq: int = 0
 
     def _consume_fault(self, endpoint_key: str) -> dict[str, Any] | None:
-        key = endpoint_key.strip().upper()
+        key = " ".join(endpoint_key.strip().split()).upper()
         rule = self.fault_rules.get(key)
         if rule is None or rule["remaining_failures"] <= 0:
             return None
@@ -129,7 +129,7 @@ class StatefulMockErpHarness:
             if method == "POST":
                 body = json.loads(request.content.decode("utf-8"))
                 raw_target = body.get("target_endpoint", "POST /erp/v1/purchase-orders")
-                key = str(raw_target).strip().upper()
+                key = " ".join(str(raw_target).strip().split()).upper()
                 fail_n = int(body.get("fail_next_n", 0))
                 if fail_n <= 0:
                     self.fault_rules.pop(key, None)
@@ -280,6 +280,20 @@ class StatefulMockErpHarness:
         if method == "POST" and path == "/erp/v1/inventory/reserve":
             if self.offline_inventory_reserve:
                 raise httpx.ConnectError("Simulated Mock ERP connection refused")
+            fault = self._consume_fault("POST /erp/v1/inventory/reserve")
+            if fault is not None:
+                code_num = fault["status_code"]
+                return httpx.Response(
+                    code_num,
+                    json={
+                        "code": (
+                            "ERP_SIMULATED_TIMEOUT"
+                            if code_num == 504
+                            else "ERP_SIMULATED_UNAVAILABLE"
+                        ),
+                        "message": f"Simulated Mock ERP failure ({code_num}) on inventory reserve.",
+                    },
+                )
             if self.reserve_503_once:
                 self.reserve_503_once = False
                 return httpx.Response(
@@ -983,3 +997,78 @@ def test_retry_master_and_price_history_logs_and_simulation_disabled_403(
     finally:
         monkeypatch.setenv("ERP_SIMULATION_ENABLED", "true")
         get_settings.cache_clear()
+
+
+def test_simulate_failure_supports_inventory_reserve_and_rejects_unsupported_endpoint_422(
+    step8_env: tuple[TestClient, StatefulMockErpHarness],
+    db_session: Session,
+    staff_token: str,
+    manager_token: str,
+) -> None:
+    """Verify /erp/simulate-failure supports inventory/reserve and rejects unknown endpoints 422."""
+    tc, harness = step8_env
+    headers = {"Authorization": f"Bearer {staff_token}"}
+    mgr_headers = {"Authorization": f"Bearer {manager_token}"}
+
+    # 1. Unsupported endpoints -> 422 UNSUPPORTED_FAULT_ENDPOINT
+    for bad_endpoint in ("GET /erp/v1/products", "POST /erp/v1/unknown"):
+        bad_res = tc.post(
+            "/api/v1/erp/simulate-failure",
+            headers=mgr_headers,
+            json={"target_endpoint": bad_endpoint, "fail_next_n": 1, "status_code": 503},
+        )
+        assert bad_res.status_code == 422, bad_res.text
+        bad_body = bad_res.json()
+        assert bad_body["code"] == "UNSUPPORTED_FAULT_ENDPOINT"
+        assert set(bad_body["details"]["supported_endpoints"]) == {
+            "POST /ERP/V1/INVENTORY/RESERVE",
+            "POST /ERP/V1/PURCHASE-ORDERS",
+        }
+
+    # 2. Arm 1-time 503 on POST /erp/v1/inventory/reserve -> confirm-order fails closed (503)
+    arm_res = tc.post(
+        "/api/v1/erp/simulate-failure",
+        headers=mgr_headers,
+        json={
+            "target_endpoint": "  post  /erp/v1/inventory/reserve ",
+            "fail_next_n": 1,
+            "status_code": 503,
+        },
+    )
+    assert arm_res.status_code == 200, arm_res.text
+    assert arm_res.json()["rules"][0]["target_endpoint"] == "POST /ERP/V1/INVENTORY/RESERVE"
+
+    customer = (
+        db_session.query(Customer)
+        .filter(Customer.company_name == "Ocean Marine Engineering")
+        .one()
+    )
+    case_res = tc.post(
+        "/api/v1/cases",
+        headers=headers,
+        json={
+            "customer_id": customer.id,
+            "incoterms": "FOB Busan",
+            "port_of_discharge": "Singapore",
+            "items": [{"raw_part_number": "SG-300", "quantity": 10}],
+        },
+    )
+    assert case_res.status_code == 201
+    cid = case_res.json()["id"]
+    assert tc.post(f"/api/v1/cases/{cid}/check-inventory", headers=headers).status_code == 200
+    quo_res = tc.post("/api/v1/quotations", headers=headers, json={"case_id": cid})
+    assert quo_res.status_code == 201
+    qid = quo_res.json()["id"]
+    assert tc.post(f"/api/v1/quotations/{qid}/approve", headers=headers, json={}).status_code == 200
+
+    # First confirm-order hits configured 503 fault -> 503 ERP_UNAVAILABLE, case stays APPROVED
+    fail_ord = tc.post(f"/api/v1/cases/{cid}/confirm-order", headers=headers)
+    assert fail_ord.status_code == 503
+    assert fail_ord.json()["code"] == "ERP_UNAVAILABLE"
+    assert harness.inventory["SG-300"]["reserved_qty"] == 0
+
+    # Second confirm-order succeeds and reserves 10 EA
+    ok_ord = tc.post(f"/api/v1/cases/{cid}/confirm-order", headers=headers)
+    assert ok_ord.status_code == 200, ok_ord.text
+    assert ok_ord.json()["status"] == "ORDERED"
+    assert harness.inventory["SG-300"]["reserved_qty"] == 10

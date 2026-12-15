@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.config import get_settings
 from app.core.security import hash_password
 from app.db import SessionLocal
 from app.models.enums import UserRole
@@ -261,6 +262,14 @@ def _default_demo_users() -> list[dict[str, Any]]:
 
 def seed_database(db: Session) -> dict[str, int]:
     """Idempotently seed demo users, canonical settings, customers, products, and trade meta."""
+    if (
+        get_settings().app_env == "production"
+        and os.getenv("ALLOW_PROD_DEMO_SEED", "").strip().lower() != "true"
+    ):
+        raise RuntimeError(
+            "Refusing to seed default demo accounts in production environment."
+        )
+
     users_created = 0
     for spec in _default_demo_users():
         normalized_email = spec["email"].lower()
@@ -362,6 +371,11 @@ def seed_database(db: Session) -> dict[str, int]:
         "products_created": products_created,
         "trade_meta_created": trade_meta_created,
     }
+
+
+def seed_all(db: Session) -> dict[str, int]:
+    """Alias for `seed_database` enforcing production seed safety guard."""
+    return seed_database(db)
 
 
 def main() -> None:

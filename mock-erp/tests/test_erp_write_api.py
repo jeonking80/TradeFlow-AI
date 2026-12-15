@@ -441,3 +441,180 @@ def test_fault_injection_blocked_when_simulation_disabled(
             assert res_get.json()["code"] == "SIMULATION_DISABLED"
     finally:
         app.dependency_overrides.clear()
+
+
+def test_fault_injection_inventory_reserve_and_unsupported_endpoint_422(
+    client: TestClient,
+) -> None:
+    # 1. Unsupported target_endpoint -> 422 UNSUPPORTED_FAULT_ENDPOINT
+    for bad_endpoint in ("GET /erp/v1/products", "POST /erp/v1/unknown", "DELETE /erp/v1/items"):
+        bad_res = client.post(
+            "/erp/v1/admin/fault-injection",
+            headers=AUTH_HEADERS,
+            json={"target_endpoint": bad_endpoint, "fail_next_n": 1, "status_code": 503},
+        )
+        assert bad_res.status_code == 422, bad_res.text
+        bad_body = bad_res.json()
+        assert bad_body["code"] == "UNSUPPORTED_FAULT_ENDPOINT"
+        assert set(bad_body["details"]["supported_endpoints"]) == {
+            "POST /ERP/V1/INVENTORY/RESERVE",
+            "POST /ERP/V1/PURCHASE-ORDERS",
+        }
+
+    # 2. Arm 1-time 503 fault on POST /erp/v1/inventory/reserve (with extra whitespace & lowercase)
+    arm_inv = client.post(
+        "/erp/v1/admin/fault-injection",
+        headers=AUTH_HEADERS,
+        json={
+            "target_endpoint": "  post   /erp/v1/inventory/reserve ",
+            "fail_next_n": 1,
+            "status_code": 503,
+        },
+    )
+    assert arm_inv.status_code == 200, arm_inv.text
+    assert arm_inv.json()["rules"][0]["target_endpoint"] == "POST /ERP/V1/INVENTORY/RESERVE"
+
+    # First reserve attempt hits 503 and leaves SG-300 reserved_qty == 0
+    fail_res = client.post(
+        "/erp/v1/inventory/reserve",
+        headers=AUTH_HEADERS,
+        json={"items": [{"part_number": "SG-300", "quantity": 10}]},
+    )
+    assert fail_res.status_code == 503
+    assert fail_res.json()["code"] == "ERP_SIMULATED_UNAVAILABLE"
+
+    inv_after_fail = client.get("/erp/v1/inventory/SG-300", headers=AUTH_HEADERS).json()
+    assert inv_after_fail["reserved_qty"] == 0
+    assert inv_after_fail["available_qty"] == 100
+
+    # Second reserve attempt succeeds cleanly
+    ok_res = client.post(
+        "/erp/v1/inventory/reserve",
+        headers=AUTH_HEADERS,
+        json={"items": [{"part_number": "SG-300", "quantity": 10}]},
+    )
+    assert ok_res.status_code == 200, ok_res.text
+    assert ok_res.json()["items"][0]["reserved_qty"] == 10
+
+    # Header-based 503 trigger on /inventory/reserve
+    hdr_fail = client.post(
+        "/erp/v1/inventory/reserve",
+        headers={**AUTH_HEADERS, "X-ERP-Simulate-Failure": "503"},
+        json={"items": [{"part_number": "SG-300", "quantity": 5}]},
+    )
+    assert hdr_fail.status_code == 503
+    assert hdr_fail.json()["code"] == "ERP_SIMULATED_UNAVAILABLE"
+
+
+def test_mock_erp_default_simulation_disabled_and_production_security_guard(
+    seeded_db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.config import validate_production_security
+
+    # 1. Default ERP_SIMULATION_ENABLED is False when env var is unset
+    monkeypatch.delenv("ERP_SIMULATION_ENABLED", raising=False)
+    monkeypatch.delenv("APP_ENV", raising=False)
+    default_settings = Settings(_env_file=None)
+    assert default_settings.ERP_SIMULATION_ENABLED is False
+    assert default_settings.erp_simulation_enabled is False
+
+    # Unset default returns 403 SIMULATION_DISABLED on /admin/fault-injection
+    def _override_get_db():
+        yield seeded_db
+
+    monkeypatch.setattr("app.main.init_db", lambda: None)
+    app.dependency_overrides[get_db] = _override_get_db
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        _env_file=None,
+        MOCK_ERP_DB_URL="sqlite:///:memory:",
+        ERP_API_KEY=TEST_API_KEY,
+    )
+    try:
+        with TestClient(app) as default_client:
+            res = default_client.post(
+                "/erp/v1/admin/fault-injection",
+                headers=AUTH_HEADERS,
+                json={"target_endpoint": "POST /erp/v1/purchase-orders", "fail_next_n": 1},
+            )
+            assert res.status_code == 403
+            assert res.json()["code"] == "SIMULATION_DISABLED"
+    finally:
+        app.dependency_overrides.clear()
+
+    # 2. Dev & test environments allow defaults
+    validate_production_security(Settings(_env_file=None, APP_ENV="development"))
+    validate_production_security(Settings(_env_file=None, APP_ENV="test"))
+
+    # 3. Production environment rejects default/weak API key, dev DB password, and simulation=True
+    with pytest.raises(RuntimeError) as exc_all:
+        validate_production_security(
+            Settings(
+                _env_file=None,
+                APP_ENV="production",
+                ERP_API_KEY="dev-mock-erp-api-key",
+                MOCK_ERP_DB_URL="postgresql+psycopg://tradeflow:tradeflow_dev_pw@db:5432/mock_erp",
+                ERP_SIMULATION_ENABLED=True,
+            )
+        )
+    msg_all = str(exc_all.value)
+    assert "ERP_API_KEY" in msg_all
+    assert "MOCK_ERP_DB_URL" in msg_all
+    assert "ERP_SIMULATION_ENABLED" in msg_all
+
+    # Short, whitespace-padded, or URL-encoded dev DB password also rejected
+    with pytest.raises(RuntimeError, match="ERP_API_KEY"):
+        validate_production_security(
+            Settings(
+                _env_file=None,
+                APP_ENV="production",
+                ERP_API_KEY="   short-key   ",
+                MOCK_ERP_DB_URL="postgresql+psycopg://erp:StrongProdPass99!@db:5432/mock_erp",
+                ERP_SIMULATION_ENABLED=False,
+            )
+        )
+
+    with pytest.raises(RuntimeError, match="MOCK_ERP_DB_URL"):
+        validate_production_security(
+            Settings(
+                _env_file=None,
+                APP_ENV="production",
+                ERP_API_KEY="prod-strong-erp-api-key-9876543210",
+                MOCK_ERP_DB_URL=(
+                    "postgresql+psycopg://erp:tradeflow%5Fdev%5Fpw@db:5432/mock_erp"
+                ),
+                ERP_SIMULATION_ENABLED=False,
+            )
+        )
+
+    # 4. Valid production settings pass cleanly
+    validate_production_security(
+        Settings(
+            _env_file=None,
+            APP_ENV="production",
+            ERP_API_KEY="prod-strong-erp-api-key-9876543210",
+            MOCK_ERP_DB_URL="postgresql+psycopg://erp:StrongProdPass99!@db:5432/mock_erp",
+            ERP_SIMULATION_ENABLED=False,
+        )
+    )
+
+
+def test_mock_erp_seed_refuses_in_production_unless_explicitly_allowed(
+    seeded_db: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.delenv("ALLOW_PROD_DEMO_SEED", raising=False)
+    get_settings.cache_clear()
+    try:
+        with pytest.raises(
+            RuntimeError,
+            match="Refusing to seed default demo data in production environment.",
+        ):
+            seed_mock_erp(seeded_db)
+
+        monkeypatch.setenv("ALLOW_PROD_DEMO_SEED", "true")
+        summary = seed_mock_erp(seeded_db)
+        assert summary["products"] >= 1
+    finally:
+        get_settings.cache_clear()

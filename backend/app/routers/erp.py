@@ -19,6 +19,7 @@ from app.models.master import User
 from app.models.operations import ErpSyncLog
 from app.models.trade_docs import PurchaseOrder, PurchaseOrderItem
 from app.schemas.erp import (
+    SUPPORTED_FAULT_ENDPOINTS,
     ErpFaultInjectionRequest,
     ErpFaultInjectionStatusResponse,
     ErpHealthResponse,
@@ -28,6 +29,7 @@ from app.schemas.erp import (
     ErpSyncLogItem,
     ErpSyncLogListResponse,
     ErpSyncRetryResponse,
+    normalize_fault_endpoint,
 )
 from app.schemas.products import ErpPurchasePriceResponse, ErpSupplierResponse
 from app.services.erp_client import (
@@ -372,8 +374,21 @@ def configure_erp_simulate_failure(
 ) -> ErpFaultInjectionStatusResponse:
     """Arm or clear a simulated Mock ERP failure rule (MANAGER only, simulation mode only)."""
     _ensure_simulation_enabled()
+    normalized_endpoint = normalize_fault_endpoint(payload.target_endpoint)
+    if normalized_endpoint not in SUPPORTED_FAULT_ENDPOINTS:
+        supported = sorted(SUPPORTED_FAULT_ENDPOINTS)
+        raise AppError(
+            f"Unsupported fault injection target endpoint '{normalized_endpoint}'. "
+            f"Supported endpoints: {', '.join(supported)}.",
+            code="UNSUPPORTED_FAULT_ENDPOINT",
+            status_code=422,
+            details={
+                "target_endpoint": normalized_endpoint,
+                "supported_endpoints": supported,
+            },
+        )
     result = erp_client.configure_fault_injection(
-        target_endpoint=payload.target_endpoint,
+        target_endpoint=normalized_endpoint,
         fail_next_n=payload.fail_next_n,
         status_code=payload.status_code,
         delay_seconds=payload.delay_seconds,

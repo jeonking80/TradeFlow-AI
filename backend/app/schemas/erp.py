@@ -76,6 +76,19 @@ class ErpSyncRetryResponse(BaseModel):
     message: str
 
 
+SUPPORTED_FAULT_ENDPOINTS: frozenset[str] = frozenset(
+    {
+        "POST /ERP/V1/PURCHASE-ORDERS",
+        "POST /ERP/V1/INVENTORY/RESERVE",
+    }
+)
+
+
+def normalize_fault_endpoint(raw: str) -> str:
+    """Normalize a fault target endpoint by collapsing whitespace and uppercasing."""
+    return " ".join(raw.strip().split()).upper()
+
+
 class ErpFaultInjectionRequest(BaseModel):
     """Request payload for POST /api/v1/erp/simulate-failure."""
 

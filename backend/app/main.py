@@ -1,9 +1,12 @@
 """TradeFlow AI Backend FastAPI application entrypoint."""
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.config import get_settings
+from app.config import get_settings, validate_production_security
 from app.core.errors import RequestIDMiddleware, register_exception_handlers
 from app.routers import (
     agent,
@@ -25,6 +28,12 @@ from app.routers import (
 )
 
 
+@asynccontextmanager
+async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    validate_production_security(get_settings())
+    yield
+
+
 def create_app() -> FastAPI:
     """Construct and configure the TradeFlow AI FastAPI application."""
     app_settings = get_settings()
@@ -33,6 +42,7 @@ def create_app() -> FastAPI:
         title="TradeFlow AI Backend",
         version="0.1.0",
         description="Marine Spare Parts Export Trade Operations Platform API",
+        lifespan=_lifespan,
     )
 
     app.add_middleware(RequestIDMiddleware)

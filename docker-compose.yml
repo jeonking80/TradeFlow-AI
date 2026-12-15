@@ -30,7 +30,8 @@ services:
     environment:
       MOCK_ERP_DB_URL: ${MOCK_ERP_DB_URL:-postgresql+psycopg://${POSTGRES_USER:-tradeflow}:${POSTGRES_PASSWORD:-tradeflow_dev_pw}@db:5432/mock_erp}
       ERP_API_KEY: ${ERP_API_KEY:-dev-mock-erp-api-key}
-      ERP_SIMULATION_ENABLED: ${ERP_SIMULATION_ENABLED:-true}
+      ERP_SIMULATION_ENABLED: ${ERP_SIMULATION_ENABLED:-false}
+      APP_ENV: ${APP_ENV:-development}
     ports:
       - "8001:8001"
     depends_on:
@@ -58,6 +59,7 @@ services:
     container_name: tradeflow-backend
     restart: unless-stopped
     environment:
+      APP_ENV: ${APP_ENV:-development}
       TRADEFLOW_DB_URL: ${TRADEFLOW_DB_URL:-postgresql+psycopg://${POSTGRES_USER:-tradeflow}:${POSTGRES_PASSWORD:-tradeflow_dev_pw}@db:5432/tradeflow}
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:-tradeflow-local-dev-jwt-secret-key-32bytes}
       JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-480}
@@ -65,9 +67,10 @@ services:
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-3.5-flash-lite}
       GEMINI_EMBEDDING_MODEL: ${GEMINI_EMBEDDING_MODEL:-gemini-embedding-2}
       GEMINI_EMBEDDING_DIM: ${GEMINI_EMBEDDING_DIM:-768}
+      LLM_PII_MASKING_ENABLED: ${LLM_PII_MASKING_ENABLED:-true}
       ERP_BASE_URL: ${ERP_BASE_URL:-http://mock-erp:8001}
       ERP_API_KEY: ${ERP_API_KEY:-dev-mock-erp-api-key}
-      ERP_SIMULATION_ENABLED: ${ERP_SIMULATION_ENABLED:-true}
+      ERP_SIMULATION_ENABLED: ${ERP_SIMULATION_ENABLED:-false}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
       STORAGE_DIR: ${STORAGE_DIR:-/app/uploads}
     ports:
@@ -102,10 +105,12 @@ services:
       dockerfile: Dockerfile
       args:
         NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8000}
+        NEXT_PUBLIC_DEMO_QUICK_LOGIN: ${NEXT_PUBLIC_DEMO_QUICK_LOGIN:-true}
     container_name: tradeflow-frontend
     restart: unless-stopped
     environment:
       NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8000}
+      NEXT_PUBLIC_DEMO_QUICK_LOGIN: ${NEXT_PUBLIC_DEMO_QUICK_LOGIN:-true}
     ports:
       - "3000:3000"
     depends_on:

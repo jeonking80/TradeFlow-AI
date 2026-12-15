@@ -1,9 +1,10 @@
 """Deterministic reversible PII masking/restoration before external LLM & embedding API calls.
 
 Security Hardening S2:
-- Masks sensitive PII (email addresses, bank account / IBAN numbers, phone / fax numbers)
-  with deterministic sequential placeholder tokens (`[EMAIL_1]`, `[ACCOUNT_1]`, `[PHONE_1]`)
-  before transmitting text to external Gemini LLM or embedding endpoints.
+- Masks sensitive PII (email addresses, Korean RRNs, bank account / IBAN numbers,
+  and phone / fax numbers) with deterministic sequential placeholder tokens
+  (`[EMAIL_1]`, `[RRN_1]`, `[ACCOUNT_1]`, `[PHONE_1]`) before transmitting text
+  to external Gemini LLM or embedding endpoints.
 - Stateful per-request/run `PiiMasker` guarantees identical values map to the exact same
   placeholder token across prompts, retrieved context, and tool responses, enabling clean
   lossless restoration on responses and tool call arguments.
@@ -31,6 +32,14 @@ _EMAIL_RE = re.compile(
     r"(?<![A-Za-z0-9_%+-])"
     r"[A-Za-z0-9][A-Za-z0-9._%+-]*@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}"
     r"(?![A-Za-z0-9_@%+-]|\.[A-Za-z0-9])"
+)
+
+# 1b. Korean Resident Registration Number (주민등록번호: YYMMDD-[1-4]XXXXXX)
+# Runs BEFORE generic bank-account and phone masking so RRNs always become [RRN_N].
+_KR_RRN_RE = re.compile(
+    r"(?<![\dA-Za-z\-])"
+    r"(?:[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01]))-[1-4][0-9]{6}"
+    r"(?![\dA-Za-z\-])"
 )
 
 # 2a. Labeled bank account numbers (preserve label prefix, mask only the account value)
@@ -69,6 +78,14 @@ _INTL_PHONE_RE = re.compile(
     r"(?![\dA-Za-z])"
 )
 
+# 3a-compact. Unseparated international phone numbers with leading '+'
+# Matches: +6561234567, +821012345678, +14155550199
+_INTL_PHONE_COMPACT_RE = re.compile(
+    r"(?<![\dA-Za-z+])"
+    r"\+[1-9]\d{7,14}"
+    r"(?![\dA-Za-z])"
+)
+
 # 3b. Korean domestic mobile / landline / fax numbers
 # Matches: 010-1234-5678, 011-234-5678, 02-1234-5678, 051-740-1234, (051) 740-1234, 070-1234-5678
 _KR_PHONE_RE = re.compile(
@@ -81,10 +98,36 @@ _KR_PHONE_RE = re.compile(
     r"(?![\dA-Za-z\-])"
 )
 
+# 3b-compact. Unseparated Korean mobile phone numbers
+# Matches: 01012345678, 0119876543
+_KR_MOBILE_COMPACT_RE = re.compile(
+    r"(?<![\dA-Za-z\-])"
+    r"01[016789]\d{7,8}"
+    r"(?![\dA-Za-z\-])"
+)
+
+# 3c. Formatted international phone numbers without leading '+'
+# Matches realistic country-code formatted numbers (9..14 total digits):
+#   82-51-000-0101, 82-10-1234-5678, 65-6123-4567, 1-415-555-0199,
+#   44-20-7946-0958, 81-3-1234-5678, 60-3-0000-2002
+# Constrains prefixes to 1-2 digit country codes and consistent separators so 3-4 digit
+# Korean bank account prefixes (110-, 1002-, 301-, 123-), HS codes (8413.60), dates,
+# UUIDs, and prices are never falsely matched.
+_INTL_PHONE_NO_PLUS_RE = re.compile(
+    r"(?<![\dA-Za-z\-$€£¥])(?<!\d\.)"
+    r"(?:1|3[0-9]|4[0-9]|6[0-6]|8[1246])"
+    r"(?:"
+    r"(?P<sep>[ .-])\d{1,4}(?P=sep)\d{2,4}(?:(?P=sep)\d{2,4})?"
+    r"|"
+    r" \d{1,4}-\d{2,4}(?:-\d{2,4})?"
+    r")"
+    r"(?![\dA-Za-z\-]|\.\d)"
+)
+
 # 4. Unlabeled Korean 3- or 4-segment bank account numbers (e.g., 110-123-456789,
 #    1002-123-456789, 123-45-678901, 301-1234-5678-91).
-# Runs AFTER phone masking so Korean phones (010-xxxx-xxxx, 051-xxx-xxxx) are already
-# replaced with [PHONE_N], and requires >= 10 total digits + non-date structure.
+# Runs AFTER RRN and phone masking so RRNs ([RRN_N]) and phones ([PHONE_N]) are already
+# replaced, and requires >= 10 total digits + non-date structure.
 _KR_BANK_ACCOUNT_RE = re.compile(
     r"(?<![\dA-Za-z\-])"
     r"(\d{3,4}-\d{2,6}-\d{4,7}(?:-\d{2,4})?)"
@@ -118,7 +161,7 @@ class PiiMasker:
     def __init__(self) -> None:
         self._value_to_token: dict[tuple[str, str], str] = {}
         self._token_to_value: dict[str, str] = {}
-        self._counters: dict[str, int] = {"EMAIL": 0, "ACCOUNT": 0, "PHONE": 0}
+        self._counters: dict[str, int] = {"EMAIL": 0, "RRN": 0, "ACCOUNT": 0, "PHONE": 0}
         self._redaction_count: int = 0
 
     @property
@@ -149,7 +192,7 @@ class PiiMasker:
         return token
 
     def mask_text_with_stats(self, text: str) -> PiiMaskResult:
-        """Mask emails, bank accounts/IBANs, and phones in `text`, returning stats."""
+        """Mask emails, RRNs, bank accounts/IBANs, and phones in `text`, returning stats."""
         if not text:
             return PiiMaskResult(masked_text=text, token_map=self.token_map, redaction_count=0)
 
@@ -159,6 +202,11 @@ class PiiMasker:
             nonlocal local_count
             local_count += 1
             return self._register_token("EMAIL", match.group(0))
+
+        def _replace_kr_rrn(match: re.Match[str]) -> str:
+            nonlocal local_count
+            local_count += 1
+            return self._register_token("RRN", match.group(0))
 
         def _replace_labeled_account(match: re.Match[str]) -> str:
             nonlocal local_count
@@ -192,6 +240,17 @@ class PiiMasker:
             local_count += 1
             return self._register_token("PHONE", match.group(0))
 
+        def _replace_intl_phone_no_plus(match: re.Match[str]) -> str:
+            nonlocal local_count
+            candidate = match.group(0)
+            if _DATE_LIKE_RE.match(candidate):
+                return candidate
+            digits = _digit_count(candidate)
+            if not (9 <= digits <= 14):
+                return candidate
+            local_count += 1
+            return self._register_token("PHONE", candidate)
+
         def _replace_kr_account(match: re.Match[str]) -> str:
             nonlocal local_count
             candidate = match.group(1)
@@ -203,10 +262,14 @@ class PiiMasker:
             return self._register_token("ACCOUNT", candidate)
 
         masked = _EMAIL_RE.sub(_replace_email, text)
+        masked = _KR_RRN_RE.sub(_replace_kr_rrn, masked)
         masked = _LABELED_ACCOUNT_RE.sub(_replace_labeled_account, masked)
         masked = _IBAN_RE.sub(_replace_iban, masked)
         masked = _INTL_PHONE_RE.sub(_replace_intl_phone, masked)
+        masked = _INTL_PHONE_COMPACT_RE.sub(_replace_intl_phone, masked)
         masked = _KR_PHONE_RE.sub(_replace_kr_phone, masked)
+        masked = _KR_MOBILE_COMPACT_RE.sub(_replace_kr_phone, masked)
+        masked = _INTL_PHONE_NO_PLUS_RE.sub(_replace_intl_phone_no_plus, masked)
         masked = _KR_BANK_ACCOUNT_RE.sub(_replace_kr_account, masked)
 
         self._redaction_count += local_count
