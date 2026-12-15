@@ -112,11 +112,36 @@ backend/.venv/bin/python scripts/scan_git_secrets.py
 
 ---
 
-## 5. 잔여 이월 항목 (STEP 10 배포 및 포트폴리오 범위)
+## 5. STEP 10 이월 항목 이행 현황
 
-STEP 9까지의 핵심 기능·보안·통합 회귀 검증은 모두 완료되었으며, 아래 운영·포트폴리오 마감 항목은 STEP 10에서 진행합니다.
+STEP 9 시점에 이월되었던 운영·포트폴리오 마감 항목 4건은 STEP 10에서 모두 구현 및 검증 완료되었습니다.
 
-1. **프로덕션 배포 시크릿 기동 가드**: `APP_ENV=production` 환경에서 기본 개발용 `JWT_SECRET_KEY` / `ERP_API_KEY`가 그대로 주입될 경우 애플리케이션 기동을 즉시 중단(Fail-Fast)하는 스타트업 검증 추가.
-2. **로그인 빠른 입력 데모 플래그 분기**: 프론트엔드 로그인 화면의 데모 계정 빠른 입력 버튼이 `NEXT_PUBLIC_DEMO_MODE=true`일 때만 노출되도록 환경 변수 분기 적용(`frontend/` 동결 해제 후 STEP 10에서 반영).
-3. **임직원 교육 및 운영용 사용자 매뉴얼**: 역할별(`STAFF`/`MANAGER`) 업무 절차, 예외 승인, RAG 문서 관리, ERP 동기화 오류 복구 가이드 문서화.
-4. **9단계 면접 시연 리허설 및 최종 산출물 패키징**: [`docs/00_proposal.md`](00_proposal.md) 9.1절 9단계 시나리오(`scripts/reset_demo.py` 초기화 → RFQ 업로드 → Agent 분기 → 공급업체 비교 → 견적/승인 → PO/인보이스 → RAG → ERP 이력) 3~5분 시연 영상 녹화 및 최종 포트폴리오 정리.
+1. **프로덕션 배포 시크릿 기동 가드 (`완료`)**: `APP_ENV=production` 환경에서 기본/약한 `JWT_SECRET_KEY`·`ERP_API_KEY`·개발 DB 비밀번호·`ERP_SIMULATION_ENABLED=true`·와일드카드 CORS `*` 차단 및 기본 데모 계정 자동 시드 차단, 첫 관리자 생성 CLI([`scripts/create_admin.py`](../scripts/create_admin.py))와 운영 Compose([`docker-compose.prod.yml`](../docker-compose.prod.yml)) 추가.
+2. **로그인 빠른 입력 데모 플래그 분기 (`완료`)**: [`frontend/src/app/login/page.tsx`](../frontend/src/app/login/page.tsx) 데모 빠른 입력을 `NEXT_PUBLIC_DEMO_QUICK_LOGIN=true`일 때만 렌더링하도록 분기(`false` 빌드 시 번들·HTML 내 데모 비밀번호 0건 검증).
+3. **임직원 교육 및 운영용 사용자 매뉴얼 (`완료`)**: [`docs/06_user_manual.md`](06_user_manual.md) 작성 완료.
+4. **9단계 시연 리허설 가이드 및 최종 제출물 패키징 (`완료`)**: [`docs/07_demo_rehearsal_guide.md`](07_demo_rehearsal_guide.md), [`docs/08_portfolio_submission_kit.md`](08_portfolio_submission_kit.md) 및 라이브 UI 화면 캡처([`docs/images/`](images/)) 작성 완료.
+
+---
+
+## 6. 실제 Gemini 확인 (Live Paid-Tier API 9단계 E2E · PII 마스킹 검증)
+
+가짜 테스트 드라이버가 아닌 **실제 Google Gemini 유료 티어 API(`gemini-3.5-flash-lite` + `gemini-embedding-2` 768차원)** 및 **실행 중인 Mock ERP + 격리된 PostgreSQL(`tradeflow_test`)** 환경에서 9단계 전체 시나리오와 PII 플레이스홀더(`llm_pii_masking_enabled=true`) 처리를 실호출 검증했습니다(API 키 값은 저장소·로그·문서 어디에도 기록하지 않음).
+
+### 6.1 9단계 실제 Gemini E2E 검증 결과
+
+| 시연 단계 | 실호출 대상 / 시나리오 | 검증 결과 (실측 수치) | 판정 |
+|---|---|---|:---:|
+| **Step 1. 드롭존 접수 · 중복 차단 · PII 추출** | 이메일(`buyer@oceanmarine.example.`), 무구분 휴대전화(`01012345678`), 무구분/구분 국제번호(`+6561234567`, `82-51-000-0101`), 주민번호(`800101-1234567`), 계좌번호(`110-123-456789`)가 포함된 RFQ 업로드 및 동일 파일 재업로드 | 발신 프롬프트 내 원문 PII 유출 **0/6건** (`[EMAIL_1]`, `[PHONE_1~3]`, `[RRN_1]`, `[ACCOUNT_1]` 전송), 무역 코드(`HP-200`, `BV-150`, `8413.60`, `2026-12-30`) 원형 보존, 추출 결과 `contact_email == "buyer@oceanmarine.example"` 무손실 복원, 재업로드 `SKIPPED_DUPLICATE` 차단 | **PASS** |
+| **Step 2. OCR 검토 확정 · 프롬프트 인젝션 방어** | 고객 RFQ 검토 확정 및 `RFQ-2026-004-injection.pdf` 실호출 추출 | 도구 비활성화(Tool-Disabled) 추출, `injection_warning == true` 탐지, 공격 지시 무시 및 고객사명(`Ocean Marine Engineering`) 정상 추출 | **PASS** |
+| **Step 3. AI Agent PII 자리표시자 · 도구 선택 · 일시중지/승인** | ① 신규 거래처 건 PII 포함 프롬프트 실행 ② 기존 활성 거래처 건 PII 포함 프롬프트 실행 | ① 원문 PII 유출 **0건**(`[EMAIL_1]`, `[PHONE_1]` 전송), 신규 거래처 감지 후 `stop_reason == NEEDS_CLARIFICATION` 일시중지 → 부서장(`MANAGER`) 거래처 승인 및 확인 완료 ② 활성 거래처 건에서 실제 Mock ERP `check_inventory -> SUCCESS` 도구 선택(2턴, `thought_signature` 오류 0건, `COMPLETED`), 최종 요약에서 이메일·전화 원문 복원(미복원 플레이스홀더 0건) | **PASS** |
+| **Step 4. 재고 판정 · SRFQ · 공급업체 2종 실추출 비교/선정** | Mock ERP 실시간 재고 확인 → `SUP-001`·`SUP-002` SRFQ 생성 → `SQ-SUP001-DemoParts.pdf`, `SQ-SUP002-SampleMarine.pdf` 실호출 추출·검토 → 비교 및 최저가 선정 | 재고 2품목 판정, 공급업체 견적 2건 실추출·비교 완료, `Sample Marine Supply` 선정 | **PASS** |
+| **Step 5–6. 저마진 부서장 예외 승인 가드 · 견적서 PDF · 회신 초안** | 마크업 `10%`(매출총이익률 `9.09% < 15%`) 견적서(`QUO-2026-001`) 생성 → 담당자 승인 시도 → 부서장 예외 승인 → PDF 및 영문 회신 초안 생성 | 담당자(`STAFF`) 승인 **`403` 차단**, 부서장(`MANAGER`) 승인 **`200` 통과**, 견적서 PDF(`3,775 bytes`, `%PDF`) 생성, 영문 회신 초안 자동 생성(`[TradeFlow] Formal Quotation QUO-2026-001`) | **PASS** |
+| **Step 7. 수주 확정 · Mock ERP 예약/발주 · PO/Invoice PDF** | 수주 확정(재고 예약) → 발주서(`PO-2026-001`) 생성 및 Mock ERP 연동 → 상업송장(`INV-2026-001`, 선적항 `Busan` → 도착항 `Singapore`) 발급 | PO PDF(`3,631 bytes`), Commercial Invoice PDF(`3,854 bytes`) 정상 생성, 거래 건 최종 상태 **`INVOICED`** 도달 | **PASS** |
+| **Step 8. 실임베딩 RAG (`0.70` 임계값) · PII 마스킹 · 환각 차단 · 감사 로그** | 사내 규정 5종 PDF(`45` 청크) `gemini-embedding-2`(768d) 실색인 → ① PII 포함 도메인 내 질의 ② 도메인 외 질의 | ① 원문 PII 유출 **0건**(`top_similarity = 0.8032 >= 0.70`, 인용: `해외영업 업무규정 p.3 (0.8032)`, `해외 거래처 관리지침 p.2 (0.8013)`), `rag_query_audit_logs`에 원문 0건·마스킹 질의문(`담당자 [EMAIL_1] (연락처 [PHONE_1], 주민번호 [RRN_1])...`, `pii_redaction_count = 3`) 저장 ② 도메인 외 질의(`내일 부산 해운대 날씨와 삼성전자 주가 전망`) `top_similarity = 0.5606 < 0.70`으로 생성 LLM 호출 **0회** 즉시 차단 | **PASS** |
+| **Step 9. 대시보드 KPI 원장 정합성** | 전체 E2E 완료 직후 `GET /api/v1/analytics/summary` 조회 | `ordered_or_invoiced_amount = "$1,001.00"`, `win_rate_percent = "100.00%"`, `avg_gross_margin_rate = "9.09%"`, 최근 활동 `CASE-2026-001 (INVOICED)` DB 원장과 일치 | **PASS** |
+
+### 6.2 핵심 확인 포인트 요약
+- **PII 자리표시자 복원 정확도**: 추출 프롬프트에 `[EMAIL_1]` 등 6종 자리표시자만 전송하고도 `gemini-3.5-flash-lite`가 구조화 스키마를 깨뜨리지 않고 자리표시자를 보존했으며, 서버 복원 단계에서 `contact_email` 및 Agent 요약문이 원문으로 무손실 복원됨을 실호출로 확인했습니다.
+- **자리표시자 혼재 시 Agent 도구 선택 안정성**: 사용자 프롬프트에 `[EMAIL_1]`·`[PHONE_1]`이 치환된 상태에서도 `gemini-3.5-flash-lite`가 멀티턴 Function Calling(`thought_signature` 유지)으로 `check_inventory` / 확인 요청(`NEEDS_CLARIFICATION`) 도구를 오류 없이 선택했습니다.
+- **실임베딩 RAG 임계값(`0.70`) 적합성**: `gemini-embedding-2`(768d) 실벡터 기준 도메인 내 질의(`0.8032`, 마진 `+0.1032`)와 도메인 외 질의(`0.5606`, 마진 `-0.1394`)가 임계값 `0.70`을 중심으로 `0.2426`의 명확한 분리 간격을 유지함을 재확인했습니다.
+

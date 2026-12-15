@@ -78,6 +78,7 @@ services:
       - "8000:8000"
     volumes:
       - uploads:/app/uploads
+      - ./scripts/create_admin.py:/app/scripts/create_admin.py:ro
     depends_on:
       db:
         condition: service_healthy

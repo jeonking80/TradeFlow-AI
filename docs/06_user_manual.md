@@ -98,6 +98,29 @@ docker compose exec backend python /app/scripts/reset_demo.py
   docker compose exec backend python /app/scripts/index_sample_knowledge.py --force
   ```
 
+### 2.4 운영 환경 첫 관리자 계정 생성
+
+운영 배포(`docker-compose.prod.yml`, `APP_ENV=production`)에서는 취약한 로컬 시연 계정의 자동 시드(`python -m app.seed`)가 차단됩니다. 최초 부서장(`MANAGER`) 계정은 아래 전용 CLI로 안전하게 생성합니다.
+
+1. **대화형 프롬프트 실행 (권장)**: 비밀번호가 셸 이력에 남지 않도록 숨김 입력(`getpass`)으로 설정합니다.
+   ```bash
+   docker compose -f docker-compose.prod.yml exec backend \
+     python /app/scripts/create_admin.py \
+     --email admin@company.com \
+     --name "System Administrator"
+   ```
+2. **환경변수 기반 비대화형 실행 (자동 배포 스크립트용)**:
+   ```bash
+   docker compose -f docker-compose.prod.yml exec \
+     -e ADMIN_EMAIL=admin@company.com \
+     -e ADMIN_NAME="Overseas Sales Director" \
+     -e ADMIN_PASSWORD="<강력한_비밀번호>" \
+     backend python /app/scripts/create_admin.py
+   ```
+
+- **비밀번호 보안 정책**: 12자 이상이며 영문 대문자·소문자·숫자·특수문자를 각각 1자 이상 포함해야 하고, 로컬 시연 비밀번호(`Manager1234!`, `Staff1234!`)는 거부됩니다. 보안상 `--password` 명령줄 인자 전달보다 대화형 입력 또는 `ADMIN_PASSWORD` 환경변수를 권장합니다.
+- **중복 계정 보호 및 비밀번호 재설정**: 동일 이메일이 이미 등록되어 있으면 기존 계정을 덮어쓰지 않고 오류로 종료합니다. 기존 관리자 비밀번호를 재설정하고 계정을 활성(`is_active=True`) 상태로 복구하려면 `--update-password` 옵션을 추가해 실행합니다.
+
 ---
 
 ## 3. 메뉴별 화면 운영 가이드

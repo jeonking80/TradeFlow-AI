@@ -1,7 +1,50 @@
 # TradeFlow AI
 
-**AI-assisted Marine Spare Parts Export Trade Operations Platform**
-가상 선박 부품 무역기업의 해외 견적 요청(RFQ) 접수부터 재고 판정, 공급업체 조달 비교, 견적서·발주서·상업송장 자동화, RAG 사내 지식검색, Mock ERP 연동까지 End-to-End로 지원하는 AI 업무 플랫폼입니다.
+**AI-assisted B2B Trade & Export Operations Automation Platform**
+
+해외 선박 부품 B2B 영업 현장에서는 비정형 영문 견적 요청서(RFQ) 접수부터 재고·공급업체 단가 비교, 마진 검증, 견적서·발주서·상업송장 작성, 사내 규정 검색, ERP 발주 등록까지 반복적인 수작업으로 인한 리드타임 지연과 휴먼 에러가 빈번히 발생합니다. **TradeFlow AI**는 **AI 추론 계층(문서 추출·RAG·Agent)**, **결정론적 서버 계산 계층(Python `Decimal`)**, **권한 기반 사람 승인 계층(Human-in-the-Loop + RBAC)**을 엄격히 분리해 End-to-End 무역·수출 영업 업무를 안전하게 자동화한 풀스택 AI 업무 플랫폼입니다.
+
+> 🎬 **3~5분 전체 시연 영상**: [시연 영상 링크 (업로드 후 교체 예정)](#)
+
+### 핵심 설계 3줄 요약
+
+1. **AI 추론과 결정론적 계산 분리**: 문서 구조화 추출·사내 규정 RAG·Agent 판단은 `gemini-3.5-flash-lite` / `gemini-embedding-2`가 수행하고, 마크업·매출총이익률·공급업체 비교 금액은 Python `Decimal(ROUND_HALF_UP)` 서버 모듈만 계산해 LLM 수치 환각을 원천 차단합니다.
+2. **승인 기반 AI 경계 통제 (12종 허용 vs 11종 차단)**: AI Agent는 조회·초안 도구 12종만 호출할 수 있으며, 신규 거래처 승인·저마진 예외 승인·공급업체 최종 선정·수주 확정·ERP 발주 등록·이메일 발송 등 11종 핵심 결정은 `RBAC` 및 상태 머신(`is_agent` 가드)으로 권한이 검증된 사람 화면에서만 실행됩니다.
+3. **운영 수준 보안 및 멱등 ERP 연동**: 외부 LLM 호출 전 4종 가역 PII 마스킹(`[EMAIL_N]`·`[PHONE_N]`·`[ACCOUNT_N]`·`[RRN_N]`), `RESTRICTED` 기밀 문서 색인 차단, RAG 질의 감사 로그, `APP_ENV=production` Fail-Fast 시크릿 가드, UUID `Idempotency-Key` 기반 모의 ERP 장애 복구 재시도를 구현했습니다.
+
+### 검증 현황 한눈에 보기
+
+| 검증 영역 | 검증 결과 (실측 기준) | 증빙 / 스크립트 |
+|---|---|---|
+| **자동화 테스트** | Backend **180 passed** · Mock ERP **28 passed** (총 **208건** 자동 테스트, `0 failed`, `0 skipped`) | `backend/tests/`, `mock-erp/tests/` |
+| **실제 Gemini 9단계 E2E & PII** | 원문 PII 유출 **0/6건** (`[EMAIL_1]`·`[PHONE_1~3]`·`[RRN_1]`·`[ACCOUNT_1]` 무손실 복원), 멀티턴 `thought_signature` 오류 0건, 실임베딩 RAG `0.8032` vs OOD `0.5606` (LLM 호출 `0`회) | [`docs/05_step9_qa_report.md`](docs/05_step9_qa_report.md) 6장 |
+| **RAG Held-Out 정량 평가** | 한국어 도메인 내 **30/30** · 영문 도메인 내 **3/3** PASS, 도메인 외 환각 **15/15** REJECT (`rag_similarity_threshold = 0.70`, `gemini-embedding-2` 768d) | [`scripts/tune_rag_threshold.py`](scripts/tune_rag_threshold.py) |
+| **보안 · 운영 하드닝** | Git 전체 이력 시크릿 스캔 **0건**, S1–S5 보안 정책, `APP_ENV=production` Fail-Fast 가드, 프로덕션 번들 데모 자격증명 0건, `create_admin.py` CLI | [`scripts/scan_git_secrets.py`](scripts/scan_git_secrets.py), [`scripts/create_admin.py`](scripts/create_admin.py) |
+| **원클릭 실행 · 아키텍처** | 4-컨테이너 Docker Compose(`frontend`, `backend`, `mock-erp`, `db`), PostgreSQL 16 + `pgvector` (25+6 테이블), REST API 100개(Backend 84 + Mock ERP 16) | [`docker-compose.yml`](docker-compose.yml), [`docker-compose.prod.yml`](docker-compose.prod.yml) |
+
+> [!NOTE]
+> **가상 데이터 및 모의 ERP 고지**: 본 프로젝트에 포함된 모든 고객사·품목·공급업체·사내 규정 PDF 문서는 포트폴리오 및 시연용으로 제작된 **100% 가상 데이터**입니다. 또한 ERP 연동 기능은 독립 컨테이너로 분리된 **모의 ERP(`mock-erp`) 서비스**를 대상으로 멱등성·장애 복구 설계를 검증한 것이며, 실제 상용 ERP 구축 경험과 명확히 구분됩니다.
+
+---
+
+## 실행 화면 미리보기 (Screenshots Gallery)
+
+실제 4-컨테이너 스택과 실 Gemini API가 연결된 실행 환경에서 캡처한 핵심 업무 화면입니다.
+
+### 1. 대시보드 — 핵심 지표 · 월별 견적/수주 추이 · 즉시 조치 큐
+![대시보드](docs/images/01_dashboard.png)
+
+### 2. 거래 건 상세 워크스페이스 — 6단계 진행 바 · 5개 업무 탭
+![거래 건 상세 워크스페이스](docs/images/02_case_workspace.png)
+
+### 3. AI 업무처리 콘솔 — 실제 Gemini 도구 호출 타임라인 · 일시중지/재개
+![AI 업무처리 콘솔](docs/images/03_agent_console.png)
+
+### 4. AI 지식 검색 — 5종 사내 규정 벡터 색인 · 출처 인용 · 환각 차단
+![AI 지식 검색](docs/images/04_knowledge_rag.png)
+
+### 5. 시스템 · ERP 연동 — 모의 ERP 상태 · 중복 방지 키 감사 로그 · 재시도
+![시스템 · ERP 연동](docs/images/05_system_erp.png)
 
 ---
 
@@ -173,7 +216,13 @@ cp .env.example .env.prod
 
 # 2. 운영 스택 빌드 및 기동 (db·mock-erp 포트 외부 미노출, APP_ENV=production 적용)
 docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --build
+
+# 3. 운영 환경 첫 관리자(MANAGER) 계정 생성 (APP_ENV=production에서는 app.seed 자동 시드 차단)
+docker compose --env-file .env.prod -f docker-compose.prod.yml exec backend \
+  python /app/scripts/create_admin.py --email admin@company.com
 ```
+
+- `scripts/create_admin.py`는 대화형 비밀번호 프롬프트(`getpass`) 또는 환경변수(`ADMIN_EMAIL`, `ADMIN_NAME`, `ADMIN_PASSWORD`) 입력을 지원하며, 최소 12자·대소문자·숫자·특수문자 조합 및 데모 비밀번호 차단 정책을 강제합니다.
 
 ---
 
@@ -187,3 +236,4 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml up -d --build
 - [05. STEP 9 통합 테스트 및 보안 점검 결과서 (`docs/05_step9_qa_report.md`)](docs/05_step9_qa_report.md)
 - [06. 운영·사용자 매뉴얼 (`docs/06_user_manual.md`)](docs/06_user_manual.md)
 - [07. 3~5분 면접·포트폴리오 9단계 시연 리허설 가이드 (`docs/07_demo_rehearsal_guide.md`)](docs/07_demo_rehearsal_guide.md)
+- [08. 최종 제출용 포트폴리오 요약서 및 이력서 키트 (`docs/08_portfolio_submission_kit.md`)](docs/08_portfolio_submission_kit.md)
