@@ -337,7 +337,7 @@ export default function MasterDataPage() {
       setSuppliersError(
         formatError(
           err,
-          "Mock ERP 공급업체 및 구매단가 이력을 불러오지 못했습니다.",
+          "모의 ERP 공급업체 및 구매단가 이력을 불러오지 못했습니다.",
         ),
       );
     } finally {
@@ -548,7 +548,7 @@ export default function MasterDataPage() {
       }
     } catch (err) {
       setProductsError(
-        formatError(err, "Mock ERP 마스터 동기화 중 오류가 발생했습니다."),
+        formatError(err, "모의 ERP 마스터 동기화 중 오류가 발생했습니다."),
       );
     } finally {
       setSyncingMaster(false);
@@ -667,7 +667,7 @@ export default function MasterDataPage() {
                 해외 고객사 마스터 (SoT: TradeFlow AI DB)
               </h2>
               <p className="text-xs text-slate-500">
-                고객사 정보는 ERP로 전송되지 않으며, AI Agent 또는 담당자가
+                고객사 정보는 ERP로 전송되지 않으며, AI 또는 담당자가
                 등록한 `DRAFT` 고객사는 `MANAGER` 승인 후 `ACTIVE`로 전환됩니다.
               </p>
             </div>
@@ -748,7 +748,7 @@ export default function MasterDataPage() {
 
             {/* Customers Table */}
             <div className="overflow-x-auto rounded-lg border border-slate-200">
-              <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+              <table className="whitespace-nowrap min-w-full divide-y divide-slate-200 text-left text-xs">
                 <thead className="bg-slate-50 font-semibold text-slate-600">
                   <tr>
                     <th className="px-4 py-3">고객사명</th>
@@ -890,7 +890,7 @@ export default function MasterDataPage() {
                 </h2>
                 <p className="text-xs text-slate-500">
                   `part_number`, `product_name`, `category`, `unit` 및 재고는
-                  Mock ERP 원본(읽기 전용)이며, `hs_code`와 `origin_country`는
+                  모의 ERP 원본(읽기 전용)이며, `hs_code`와 `origin_country`는
                   TradeFlow DB에 보존되어 ERP 재동기화 후에도 유지됩니다.
                 </p>
               </div>
@@ -921,7 +921,7 @@ export default function MasterDataPage() {
                   />
                 </div>
                 <div className="text-xs text-slate-500">
-                  행 클릭 시 우측에서 실시간 Mock ERP 가용재고 및 등록
+                  행 클릭 시 우측에서 실시간 모의 ERP 가용재고 및 등록
                   공급업체를 조회합니다 · 총{" "}
                   <strong className="text-slate-900">{productsTotal}</strong>건
                 </div>
@@ -943,14 +943,14 @@ export default function MasterDataPage() {
 
               {/* Products Table with clear SoT Column Groups */}
               <div className="overflow-x-auto rounded-lg border border-slate-200">
-                <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+                <table className="whitespace-nowrap min-w-full divide-y divide-slate-200 text-left text-xs">
                   <thead>
                     <tr className="border-b border-slate-200 text-[10px] font-bold uppercase tracking-wide">
                       <th
                         colSpan={4}
                         className="bg-sky-50/80 px-4 py-1.5 text-sky-800"
                       >
-                        Mock ERP 원본 (Read-Only)
+                        모의 ERP 원본 (읽기 전용)
                       </th>
                       <th
                         colSpan={3}
@@ -960,7 +960,7 @@ export default function MasterDataPage() {
                       </th>
                     </tr>
                     <tr className="bg-slate-50 font-semibold text-slate-600">
-                      <th className="px-4 py-3">품번 (Part No.)</th>
+                      <th className="px-4 py-3">품번</th>
                       <th className="px-4 py-3">품명</th>
                       <th className="px-4 py-3">카테고리</th>
                       <th className="px-4 py-3">단위 (Unit)</th>
@@ -1119,7 +1119,7 @@ export default function MasterDataPage() {
                 {productDetailLoading ? (
                   <div className="flex items-center justify-center py-8 text-xs text-slate-500">
                     <Loader2 className="mr-2 h-4 w-4 animate-spin text-sky-600" />
-                    Mock ERP 실시간 재고 및 공급업체 정보를 조회하는 중...
+                    모의 ERP 실시간 재고 및 공급업체 정보를 조회하는 중...
                   </div>
                 ) : productDetailError ? (
                   <div className="flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-700">
@@ -1238,7 +1238,7 @@ export default function MasterDataPage() {
                         ) : (
                           <p className="mt-2 text-xs text-amber-700">
                             {productDetail.erp_available === false
-                              ? "Mock ERP 연결이 일시적으로 불가하여 실시간 재고를 불러오지 못했습니다. 캐시된 마스터 정보만 표시됩니다."
+                              ? "모의 ERP 연결이 일시적으로 불가하여 실시간 재고를 불러오지 못했습니다. 캐시된 마스터 정보만 표시됩니다."
                               : "실시간 재고 정보를 가져올 수 없습니다."}
                           </p>
                         )}
@@ -1250,7 +1250,7 @@ export default function MasterDataPage() {
                       <div className="h-full rounded-lg border border-slate-200 p-4">
                         <div className="mb-3 flex items-center justify-between">
                           <h4 className="text-xs font-bold text-slate-900">
-                            등록 공급업체 (Mock ERP 매핑)
+                            등록 공급업체 (모의 ERP 매핑)
                           </h4>
                           <span className="text-[11px] text-slate-500">
                             {(productDetail.registered_suppliers ?? []).length}
@@ -1269,7 +1269,7 @@ export default function MasterDataPage() {
                               <p className="mt-1 text-[11px] text-amber-800">
                                 해당 품목(`{productDetail.part_number}`)은 Mock
                                 ERP에 등록된 공급업체 및 과거 구매단가가
-                                없습니다. AI Agent 실행 시{" "}
+                                없습니다. AI 실행 시{" "}
                                 <strong>UNREGISTERED_PRICE_OR_SUPPLIER</strong>{" "}
                                 확인 요청 분기가 트리거됩니다.
                               </p>
@@ -1277,7 +1277,7 @@ export default function MasterDataPage() {
                           </div>
                         ) : (
                           <div className="overflow-x-auto rounded-lg border border-slate-200">
-                            <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+                            <table className="whitespace-nowrap min-w-full divide-y divide-slate-200 text-left text-xs">
                               <thead className="bg-slate-50 font-semibold text-slate-600">
                                 <tr>
                                   <th className="px-3 py-2.5">코드</th>
@@ -1338,8 +1338,8 @@ export default function MasterDataPage() {
           <div className="flex items-start gap-2.5 rounded-xl border border-sky-200 bg-sky-50 px-4 py-3 text-xs text-sky-900">
             <Info className="mt-0.5 h-4 w-4 shrink-0 text-sky-600" />
             <div>
-              <strong>읽기 전용 (Mock ERP SoT):</strong> 공급업체 마스터 원본은
-              Mock ERP이며, 신규 공급업체 등록은 MVP 범위 밖입니다.
+              <strong>읽기 전용 (ERP 원본):</strong> 공급업체 마스터 원본은
+              모의 ERP이며, 신규 공급업체 등록은 이 데모에서 지원하지 않습니다.
             </div>
           </div>
 
@@ -1355,10 +1355,10 @@ export default function MasterDataPage() {
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-6 py-4">
               <div>
                 <h2 className="text-sm font-bold text-slate-900">
-                  등록 공급업체 목록 (Mock ERP `/erp/v1/suppliers`)
+                  등록 공급업체 목록 (모의 ERP)
                 </h2>
                 <p className="text-xs text-slate-500">
-                  품목 조달 시 견적 요청(SRFQ) 및 단가 비교 대상 공급업체 원장
+                  품목 조달 시 견적 요청 및 단가 비교 대상 공급업체 원장
                 </p>
               </div>
               <button
@@ -1376,7 +1376,7 @@ export default function MasterDataPage() {
 
             <div className="p-6">
               <div className="overflow-x-auto rounded-lg border border-slate-200">
-                <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+                <table className="whitespace-nowrap min-w-full divide-y divide-slate-200 text-left text-xs">
                   <thead className="bg-slate-50 font-semibold text-slate-600">
                     <tr>
                       <th className="px-4 py-3">공급업체 코드</th>
@@ -1455,7 +1455,7 @@ export default function MasterDataPage() {
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 px-6 py-4">
               <div>
                 <h2 className="text-sm font-bold text-slate-900">
-                  구매단가 이력 (Mock ERP `/erp/v1/purchase-prices`)
+                  구매단가 이력 (모의 ERP)
                 </h2>
                 <p className="text-xs text-slate-500">
                   단일 통화 USD 기준 과거 참고 단가 및 발주 연계 이력
@@ -1489,7 +1489,7 @@ export default function MasterDataPage() {
 
             <div className="p-6">
               <div className="overflow-x-auto rounded-lg border border-slate-200">
-                <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+                <table className="whitespace-nowrap min-w-full divide-y divide-slate-200 text-left text-xs">
                   <thead className="bg-slate-50 font-semibold text-slate-600">
                     <tr>
                       <th className="px-4 py-3">적용일</th>
@@ -1899,7 +1899,7 @@ export default function MasterDataPage() {
                   <strong className="font-mono text-slate-600">
                     {tradeMetaTarget.unit}
                   </strong>{" "}
-                  (Mock ERP 원본 — 수정 불가)
+                  (모의 ERP 원본 — 수정 불가)
                 </div>
               </div>
               <div>

@@ -92,7 +92,7 @@ export function AgentLogsTab({ caseData }: AgentLogsTabProps) {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h3 className="text-sm font-bold text-slate-900">
-            AI Agent 실행 및 도구 호출 감사 로그 ({runs.length}건)
+            AI 처리 기록 ({runs.length}건)
           </h3>
           <p className="mt-0.5 text-xs text-slate-500">
             거래 진행 중 실행된 AI 업무 처리 이력과 단계별 허용 도구 호출 내역을
@@ -115,7 +115,7 @@ export function AgentLogsTab({ caseData }: AgentLogsTabProps) {
             <Bot className="h-5 w-5" />
           </div>
           <p className="mt-3 text-sm font-semibold text-slate-800">
-            아직 이 거래 건에 대한 AI Agent 실행 이력이 없습니다
+            아직 이 거래 건에 대한 AI 실행 이력이 없습니다
           </p>
           <p className="mt-1 text-xs text-slate-500">
             AI 업무처리 콘솔에서 이 거래 건({caseData.case_no})을 대상으로
@@ -127,7 +127,7 @@ export function AgentLogsTab({ caseData }: AgentLogsTabProps) {
             className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-[#0f172a] px-4 py-2 text-xs font-semibold text-white transition hover:bg-slate-800"
           >
             <Bot className="h-3.5 w-3.5" />
-            AI Agent 콘솔에서 실행
+            AI 업무처리 화면에서 실행
           </Link>
         </div>
       ) : (

@@ -6,7 +6,6 @@ import { useRouter } from "next/navigation";
 import {
   AlertCircle,
   AlertTriangle,
-  ArrowRight,
   Briefcase,
   ChevronLeft,
   ChevronRight,
@@ -251,7 +250,7 @@ export default function CasesListPage() {
               type="text"
               value={searchInput}
               onChange={(e) => setSearchInput(e.target.value)}
-              placeholder="Case No, 고객사명 검색..."
+              placeholder="거래 번호 또는 고객사명으로 검색"
               className="w-full rounded-lg border border-slate-300 bg-white py-2 pl-9 pr-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-sky-500 focus:outline-none focus:ring-2 focus:ring-sky-500/20"
             />
           </div>
@@ -294,13 +293,14 @@ export default function CasesListPage() {
             className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3.5 py-2 text-xs font-semibold text-sky-700 transition hover:bg-sky-100"
           >
             <Plus className="h-3.5 w-3.5" />
-            신규 거래 건 수동 생성
+            직접 등록
           </button>
           <Link
             href="/documents"
             className="inline-flex items-center gap-1.5 rounded-lg bg-[#0f172a] px-4 py-2 text-xs font-semibold text-white transition hover:bg-slate-800"
           >
-            <Upload className="h-3.5 w-3.5" />+ RFQ 문서 업로드
+            <Upload className="h-3.5 w-3.5" />
+            견적 요청서 올리기
           </Link>
         </div>
       </div>
@@ -316,7 +316,7 @@ export default function CasesListPage() {
               : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
           }`}
         >
-          전체 (ALL)
+          전체
         </button>
         {CASE_STATUS_ORDER.map((status) => {
           const meta = CASE_STATUS_META[status];
@@ -334,7 +334,6 @@ export default function CasesListPage() {
             >
               <span className={`h-1.5 w-1.5 rounded-full ${meta.dotClass}`} />
               <span>{meta.labelKo}</span>
-              <span className="font-mono text-[10px] opacity-70">{status}</span>
             </button>
           );
         })}
@@ -368,18 +367,18 @@ export default function CasesListPage() {
         </div>
 
         <div className="overflow-x-auto">
-          <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
-            <thead className="bg-slate-50 font-semibold text-slate-600">
+          <table className="min-w-full divide-y divide-slate-200 whitespace-nowrap text-left text-[13px]">
+            <thead className="bg-slate-50 text-xs font-semibold text-slate-500">
               <tr>
-                <th className="px-4 py-3">Case No</th>
+                <th className="px-4 py-3">거래 번호</th>
                 <th className="px-4 py-3">고객사</th>
-                <th className="px-4 py-3">품목 수</th>
-                <th className="px-4 py-3">인코텀즈 / 부대비용</th>
-                <th className="px-4 py-3">현재 상태</th>
-                <th className="px-4 py-3">최신 견적서</th>
+                <th className="px-4 py-3">품목</th>
+                <th className="px-4 py-3">거래 조건</th>
+                <th className="px-4 py-3">상태</th>
+                <th className="px-4 py-3">최근 견적서</th>
                 <th className="px-4 py-3 text-right">견적 합계 (USD)</th>
-                <th className="px-4 py-3">최종 업데이트</th>
-                <th className="px-4 py-3 text-right">상세</th>
+                <th className="px-4 py-3">최근 변경</th>
+                <th className="px-4 py-3" aria-label="열기" />
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -408,8 +407,8 @@ export default function CasesListPage() {
                         )}
                       </p>
                       <p className="mt-1 text-xs text-slate-500">
-                        RFQ 문서를 업로드하거나 상단의 &apos;신규 거래 건 수동
-                        생성&apos; 버튼으로 새 거래 건을 등록할 수 있습니다.
+                        고객의 견적 요청서를 올리면 AI가 내용을 읽어 거래 건을
+                        만듭니다. 직접 등록할 수도 있습니다.
                       </p>
                       <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                         <button
@@ -418,14 +417,14 @@ export default function CasesListPage() {
                           className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3.5 py-2 text-xs font-semibold text-sky-700 hover:bg-sky-100"
                         >
                           <Plus className="h-3.5 w-3.5" />
-                          신규 거래 건 수동 생성
+                          직접 등록
                         </button>
                         <Link
                           href="/documents"
                           className="inline-flex items-center gap-1.5 rounded-lg bg-[#0f172a] px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800"
                         >
                           <Upload className="h-3.5 w-3.5" />
-                          RFQ 문서 업로드
+                          견적 요청서 올리기
                         </Link>
                       </div>
                     </div>
@@ -442,7 +441,7 @@ export default function CasesListPage() {
                       onClick={() => router.push(`/cases/${item.id}`)}
                       className="cursor-pointer transition hover:bg-sky-50/40"
                     >
-                      <td className="px-4 py-3 font-mono font-bold text-slate-900">
+                      <td className="px-4 py-3.5 font-mono text-xs font-bold text-slate-900">
                         {item.case_no}
                       </td>
                       <td className="px-4 py-3">
@@ -455,12 +454,12 @@ export default function CasesListPage() {
                         </div>
                         {item.port_of_discharge && (
                           <div className="text-[11px] text-slate-400">
-                            POD: {item.port_of_discharge}
+                            도착항 {item.port_of_discharge}
                           </div>
                         )}
                       </td>
-                      <td className="px-4 py-3 font-mono text-slate-700">
-                        {item.item_count}개 품목
+                      <td className="px-4 py-3 text-slate-700">
+                        {item.item_count}개
                       </td>
                       <td className="px-4 py-3">
                         <div className="flex flex-wrap items-center gap-1.5">
@@ -478,7 +477,7 @@ export default function CasesListPage() {
                               {!item.surcharge_confirmed && (
                                 <AlertTriangle className="h-2.5 w-2.5" />
                               )}
-                              CIF 부대비용{" "}
+                              부대비용{" "}
                               {item.surcharge_confirmed
                                 ? formatUsd(item.surcharge_amount)
                                 : "미확정"}
@@ -513,16 +512,14 @@ export default function CasesListPage() {
                       <td className="px-4 py-3 text-slate-500">
                         {formatDateTime(item.updated_at)}
                       </td>
-                      <td
-                        className="px-4 py-3 text-right"
-                        onClick={(e) => e.stopPropagation()}
-                      >
+                      <td className="px-4 py-3 text-right">
                         <Link
                           href={`/cases/${item.id}`}
-                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 transition hover:border-sky-300 hover:bg-sky-50 hover:text-sky-700"
+                          aria-label={`${item.case_no} 열기`}
+                          onClick={(e) => e.stopPropagation()}
+                          className="inline-flex rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
                         >
-                          워크스페이스
-                          <ArrowRight className="h-3 w-3" />
+                          <ChevronRight className="h-4 w-4" />
                         </Link>
                       </td>
                     </tr>
@@ -574,10 +571,10 @@ export default function CasesListPage() {
             <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4">
               <div>
                 <h3 className="text-sm font-bold text-slate-900">
-                  신규 거래 건 수동 생성
+                  거래 건 직접 등록
                 </h3>
                 <p className="mt-0.5 text-xs text-slate-500">
-                  ACTIVE 고객사 및 품목 정보를 입력해 거래 건을 바로 생성합니다.
+                  고객사와 요청 품목을 입력해 거래 건을 만듭니다.
                 </p>
               </div>
               <button
@@ -593,7 +590,7 @@ export default function CasesListPage() {
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700">
-                    해외 고객사 (ACTIVE 고객사)
+                    고객사
                   </label>
                   <select
                     value={customerId}
@@ -612,7 +609,7 @@ export default function CasesListPage() {
                   >
                     <option value="">
                       {loadingCustomers
-                        ? "고객사 목록 로딩 중..."
+                        ? "고객사 목록을 불러오는 중..."
                         : "고객사 선택 (선택 사항)"}
                     </option>
                     {activeCustomers.map((c) => {
@@ -644,7 +641,7 @@ export default function CasesListPage() {
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700">
-                    선적항 (Port of Loading)
+                    선적항
                   </label>
                   <input
                     type="text"
@@ -655,7 +652,7 @@ export default function CasesListPage() {
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-700">
-                    도착항 (Port of Discharge)
+                    도착항
                   </label>
                   <input
                     type="text"
@@ -698,7 +695,7 @@ export default function CasesListPage() {
               <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-bold text-slate-800">
-                    요청 품목 (Items)
+                    요청 품목
                   </span>
                   <button
                     type="button"
@@ -727,7 +724,7 @@ export default function CasesListPage() {
                               e.target.value,
                             )
                           }
-                          placeholder={`Part No (#${idx + 1})`}
+                          placeholder={`품번 ${idx + 1}`}
                           className="w-full rounded border border-slate-300 px-2 py-1.5 font-mono text-xs text-slate-900 focus:border-sky-500 focus:outline-none"
                         />
                       </div>

@@ -715,7 +715,7 @@ export default function DashboardPage() {
         </div>
 
         <div className="overflow-x-auto">
-          <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+          <table className="whitespace-nowrap min-w-full divide-y divide-slate-200 text-left text-xs">
             <thead className="bg-slate-50 text-[11px] font-semibold text-slate-600">
               <tr>
                 <th className="px-6 py-3">거래 번호</th>

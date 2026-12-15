@@ -457,7 +457,7 @@ function DropResultCard({
               {isDuplicate
                 ? `기존 거래 건 #${targetCaseId} 열기`
                 : result.case_no
-                  ? `${result.case_no} 워크스페이스 열기`
+                  ? `${result.case_no} 열기`
                   : `거래 건 #${targetCaseId} 열기`}
               <ExternalLink className="h-3 w-3" />
             </Link>
@@ -1532,7 +1532,7 @@ export default function DocumentsInboxPage() {
 
             {/* Table */}
             <div className="overflow-x-auto">
-              <table className="min-w-full divide-y divide-slate-200 text-xs">
+              <table className="whitespace-nowrap min-w-full divide-y divide-slate-200 text-xs">
                 <thead className="bg-slate-50 text-[11px] font-semibold text-slate-600">
                   <tr>
                     <th className="px-4 py-3 text-left">파일명</th>
@@ -1978,7 +1978,7 @@ export default function DocumentsInboxPage() {
               </div>
               <p className="mt-1 text-xs text-slate-500">
                 대상 거래 건을 선택한 뒤 공급업체 회신 문서를 투입하면 품목별
-                단가·납기·원산지를 추출하고 비교 매트릭스를 자동 갱신합니다.
+                단가·납기·원산지를 추출하고 비교표를 자동 갱신합니다.
               </p>
 
               {/* Target Case Selector */}
@@ -2079,7 +2079,7 @@ export default function DocumentsInboxPage() {
                       공급업체 회신 견적서 파일을 드롭하거나 클릭해 투입
                     </span>
                     <span className="mt-1 text-[11px] text-slate-500">
-                      원산지 불일치 자동 감지 및 공급업체 비교 매트릭스 자동
+                      원산지 불일치 자동 감지 및 공급업체 비교표 자동
                       반영
                     </span>
                   </>
@@ -2202,7 +2202,7 @@ export default function DocumentsInboxPage() {
             )}
 
             <div className="overflow-x-auto">
-              <table className="min-w-full divide-y divide-slate-200 text-xs">
+              <table className="whitespace-nowrap min-w-full divide-y divide-slate-200 text-xs">
                 <thead className="bg-slate-50 text-[11px] font-semibold text-slate-600">
                   <tr>
                     <th className="px-4 py-3 text-left">파일명</th>

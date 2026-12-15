@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, type ReactNode } from "react";
-import { useRouter } from "next/navigation";
+import { useEffect, useState, type ReactNode } from "react";
+import { usePathname, useRouter } from "next/navigation";
 import { Loader2 } from "lucide-react";
 
 import { Sidebar } from "@/components/layout/Sidebar";
@@ -15,6 +15,12 @@ export default function ProtectedAppLayout({
 }) {
   const router = useRouter();
   const { user, loading } = useAuth();
+  const pathname = usePathname();
+  const [navOpen, setNavOpen] = useState(false);
+
+  useEffect(() => {
+    setNavOpen(false);
+  }, [pathname]);
 
   useEffect(() => {
     if (!loading && !user) {
@@ -35,10 +41,12 @@ export default function ProtectedAppLayout({
 
   return (
     <div className="min-h-screen bg-slate-50">
-      <Sidebar />
-      <div className="flex min-h-screen flex-col pl-64">
-        <Topbar />
-        <main className="mx-auto w-full max-w-7xl flex-1 p-6">{children}</main>
+      <Sidebar open={navOpen} onClose={() => setNavOpen(false)} />
+      <div className="flex min-h-screen min-w-0 flex-col lg:pl-64">
+        <Topbar onOpenNav={() => setNavOpen(true)} />
+        <main className="mx-auto w-full min-w-0 max-w-7xl flex-1 p-4 sm:p-6">
+          {children}
+        </main>
       </div>
     </div>
   );

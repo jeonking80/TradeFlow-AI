@@ -214,7 +214,7 @@ export function QuotationTab({
       await onRefresh();
       setSelectedQuotationId(getQuotationId(created));
       setActionMessage(
-        `견적서 ${created.quotation_no} (v${created.version})가 결정론적 Decimal 계산으로 생성되었습니다.`,
+        `견적서 ${created.quotation_no} (v${created.version})가 생성되었습니다.`,
       );
     } catch (err) {
       setActionError(formatApiError(err, "견적서 생성에 실패했습니다."));
@@ -336,7 +336,7 @@ export function QuotationTab({
       setCancelCaseOnReject(false);
       setActionMessage(
         cancelCaseOnReject
-          ? "견적이 반려되고 거래 건이 종료(CANCELLED)되었습니다."
+          ? "견적을 반려하고 거래 건을 종료했습니다."
           : "견적이 반려되었습니다. '수정 (새 버전 생성)'으로 마크업·조건을 조정하여 새 버전을 생성할 수 있습니다.",
       );
       await onRefresh();
@@ -411,8 +411,8 @@ export function QuotationTab({
     : blockedByLowMargin
       ? "최저 마진(15%) 미달: MANAGER 예외 승인 필요"
       : blockedByUnconfirmedSurcharge
-        ? "CIF 등 수동 부대비용(surcharge_confirmed)을 먼저 확정해 주세요."
-        : "견적서 승인 (Human Only)";
+        ? "부대비용을 먼저 확정해 주세요."
+        : "견적서 승인";
 
   return (
     <div className="space-y-6">
@@ -421,11 +421,11 @@ export function QuotationTab({
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
           <div>
             <h3 className="text-sm font-bold text-slate-900">
-              견적서 생성 (결정론적 Python Decimal 계산)
+              견적서 만들기
             </h3>
             <p className="mt-0.5 text-xs text-slate-500">
-              확정 원가(`INVENTORY` 평균단가 / `PROCUREMENT` 선정 공급업체
-              단가)에 마크업률을 적용해 서버에서 결정론적으로 산출합니다.
+              확정 원가(재고 품목은 평균 단가, 조달 품목은 선정한 공급업체
+              단가)에 마크업률을 적용합니다. 금액 계산은 AI가 아닌 서버가 합니다.
             </p>
           </div>
           <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-700">
@@ -452,7 +452,7 @@ export function QuotationTab({
             </div>
             <div>
               <label className="block text-[11px] font-semibold text-slate-700">
-                결제 조건 (Payment Terms)
+                결제 조건
               </label>
               <input
                 type="text"
@@ -465,7 +465,7 @@ export function QuotationTab({
             </div>
             <div>
               <label className="block text-[11px] font-semibold text-slate-700">
-                견적 유효기간 (Validity Days)
+                견적 유효기간 (일)
               </label>
               <input
                 type="number"
@@ -684,7 +684,7 @@ export function QuotationTab({
                     </p>
                     <p className="mt-0.5 text-amber-800">
                       현재 견적서(v{activeQuotation.version})에서 부대비용 금액을
-                      입력하고 확정(`surcharge_confirmed`)하여 새 버전(v
+                      입력하고 확정해 새 버전(v
                       {activeQuotation.version + 1})을 생성해야 승인이 가능합니다.
                     </p>
                   </div>
@@ -803,7 +803,7 @@ export function QuotationTab({
               </div>
               <div>
                 <span className="text-[11px] text-slate-500">
-                  POL → POD
+                  선적항 → 도착항
                 </span>
                 <div className="font-medium text-slate-800">
                   {activeQuotation.port_of_loading} →{" "}
@@ -855,7 +855,7 @@ export function QuotationTab({
 
             {/* Itemized Quotation Table */}
             <div className="overflow-x-auto rounded-lg border border-slate-200">
-              <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+              <table className="whitespace-nowrap min-w-full divide-y divide-slate-200 text-left text-xs">
                 <thead className="bg-slate-50 font-semibold text-slate-600">
                   <tr>
                     <th className="px-3 py-2.5">Part Number</th>
@@ -929,8 +929,7 @@ export function QuotationTab({
               고객 견적 회신 영문 이메일 초안 ({replyDrafts.length}건)
             </h4>
             <span className="text-[11px] text-slate-500">
-              실제 외부 이메일 발송은 MVP 범위 제외입니다. 복사하여 발송해
-              주세요.
+              이 시스템은 이메일을 직접 보내지 않습니다. 복사해서 보내 주세요.
             </span>
           </div>
           <div className="mt-3 space-y-3">
@@ -981,7 +980,7 @@ export function QuotationTab({
                 </h4>
                 <p className="mt-0.5 text-xs text-slate-500">
                   기존 버전(v{activeQuotation.version})은 SUPERSEDED로 보존되고
-                  새 버전이 결정론적으로 재계산됩니다.
+                  새 버전으로 다시 계산됩니다.
                 </p>
               </div>
               <button
@@ -1049,7 +1048,7 @@ export function QuotationTab({
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700">
-                    선적항 (POL)
+                    선적항
                   </label>
                   <input
                     type="text"
@@ -1060,7 +1059,7 @@ export function QuotationTab({
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-700">
-                    도착항 (POD)
+                    도착항
                   </label>
                   <input
                     type="text"
@@ -1075,7 +1074,7 @@ export function QuotationTab({
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label className="block text-xs font-semibold text-slate-700">
-                      부대비용 (Surcharge USD)
+                      부대비용 (USD)
                     </label>
                     <input
                       type="text"
@@ -1106,7 +1105,7 @@ export function QuotationTab({
                     }
                     className="h-4 w-4 rounded border-slate-300 text-sky-600"
                   />
-                  부대비용 확정 완료 (`surcharge_confirmed`)
+                  부대비용을 확정합니다
                 </label>
               </div>
 
@@ -1286,7 +1285,7 @@ export function QuotationTab({
                   className="mt-0.5 h-4 w-4 rounded border-rose-300 text-rose-600"
                 />
                 <span>
-                  <strong>거래 건 함께 종료 (CANCELLED)</strong>
+                  <strong>거래 건도 함께 종료</strong>
                   <span className="block text-[11px] font-normal text-rose-700">
                     체크하지 않으면 거래 건은 승인 대기 상태를 유지하며 새
                     버전으로 수정할 수 있습니다.

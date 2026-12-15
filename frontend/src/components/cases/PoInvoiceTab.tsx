@@ -150,13 +150,13 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
       );
       if (hasFailedSync) {
         setPoInfoBanner(
-          `발주서(${poNos})가 생성되었으나 ERP 연동이 일시 실패했습니다. 아래 'ERP 등록 재시도' 버튼으로 동일 멱등키 기반 복구를 실행해 주세요.`,
+          `발주서(${poNos})가 생성되었으나 ERP 연동이 일시 실패했습니다. 아래 'ERP 등록 재시도' 버튼으로 같은 중복 방지 키로 복구를 실행해 주세요.`,
         );
       } else {
         setPoMessage(
           `발주서(${poNos})가 생성되었습니다. (외부 조달 품목 전용${
             excludedCount > 0 ? `, 사내 재고 출고 ${excludedCount}건 제외` : ""
-          }, 중복 방지 멱등키 발급 완료)`,
+          }, 중복 방지 키 발급 완료)`,
         );
       }
       await onRefresh();
@@ -195,7 +195,7 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
           : `발주서 ${res.po_no}`;
         if (res.idempotent_replay) {
           setPoMessage(
-            `중복 방지 복구 완료 — 동일 멱등키로 기존 등록 건(${erpPoLabel})을 안전하게 확인했습니다.`,
+            `중복 방지 복구 완료 — 같은 중복 방지 키로 기존 등록 건(${erpPoLabel})을 안전하게 확인했습니다.`,
           );
         } else {
           setPoMessage(
@@ -209,7 +209,7 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
       }
       await onRefresh();
     } catch (err) {
-      setPoError(formatApiError(err, "Mock ERP 발주 등록 재시도에 실패했습니다."));
+      setPoError(formatApiError(err, "ERP 발주 등록 재시도에 실패했습니다."));
       await onRefresh();
     } finally {
       setRetryingPoId(null);
@@ -234,7 +234,7 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
   async function handleCreateInvoice(e: FormEvent) {
     e.preventDefault();
     if (!shipmentDate) {
-      setInvoiceError("선적 예정일(Shipment Date)을 입력해 주세요.");
+      setInvoiceError("선적 예정일을 입력해 주세요.");
       return;
     }
     setCreatingInvoice(true);
@@ -303,7 +303,7 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
             </div>
             <div>
               <h3 className="text-sm font-bold text-slate-900">
-                1단계: 고객 수주 확정 (견적 승인 → 수주 확정)
+                1단계: 수주 확정
               </h3>
               <p className="mt-0.5 text-xs text-slate-500">
                 승인된 견적에 대해 고객 발주 의사를 확인한 후 담당자가 직접
@@ -315,7 +315,7 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
           {isOrderedOrInvoiced ? (
             <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800">
               <CheckCircle2 className="h-4 w-4 text-emerald-600" />
-              수주 확정 완료 ({formatCaseStatusLabel(caseData.status)})
+              수주 확정 완료
             </span>
           ) : (
             <button
@@ -370,11 +370,11 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
             </div>
             <div>
               <h3 className="text-sm font-bold text-slate-900">
-                2단계: 발주서 (Purchase Order) 생성 &amp; PDF (
+                2단계: 발주서 발행 (
                 {caseData.purchase_orders.length}건)
               </h3>
               <p className="mt-0.5 text-xs text-slate-500">
-                고유 UUID 멱등키로 중복 발주를 차단하며, 영문 발주서 PDF를
+                고유한 중복 방지 키로 중복 발주를 차단하며, 영문 발주서 PDF를
                 생성하고 ERP에 등록합니다.
               </p>
             </div>
@@ -409,7 +409,7 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
             <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
               <div>
                 <label className="block text-[11px] font-semibold text-slate-700">
-                  납품 희망일 (Expected Delivery Date)
+                  납품 희망일
                 </label>
                 <input
                   type="date"
@@ -521,7 +521,7 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
                         )}
                       </div>
                       <div className="font-mono text-[11px] text-slate-500">
-                        중복 방지 멱등키: {po.idempotency_key}
+                        중복 방지 키: {po.idempotency_key}
                       </div>
                     </div>
 
@@ -579,7 +579,7 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
                   )}
 
                   <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
-                    <table className="min-w-full divide-y divide-slate-100 text-left text-xs">
+                    <table className="whitespace-nowrap min-w-full divide-y divide-slate-100 text-left text-xs">
                       <thead className="bg-slate-50 font-semibold text-slate-600">
                         <tr>
                           <th className="px-3 py-2">Part Number</th>
@@ -636,7 +636,7 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
             </div>
             <div>
               <h3 className="text-sm font-bold text-slate-900">
-                3단계: 상업송장 (Commercial Invoice) 발행 및 거래 완료
+                3단계: 송장(Commercial Invoice) 발행
               </h3>
               <p className="mt-0.5 text-xs text-slate-500">
                 선적일, 선박/항공편명, 결제 조건 및 품목별 HS 코드·원산지를
@@ -660,7 +660,7 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
             <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
               <div>
                 <label className="block text-[11px] font-semibold text-slate-700">
-                  선적 예정일 (Shipment Date){" "}
+                  선적 예정일{" "}
                   <span className="text-rose-600">*</span>
                 </label>
                 <input
@@ -673,7 +673,7 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
               </div>
               <div>
                 <label className="block text-[11px] font-semibold text-slate-700">
-                  선박명 / 항공편 (Vessel or Flight)
+                  선박명 / 항공편
                 </label>
                 <input
                   type="text"
@@ -685,7 +685,7 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
               </div>
               <div>
                 <label className="block text-[11px] font-semibold text-slate-700">
-                  결제 조건 (Payment Terms)
+                  결제 조건
                 </label>
                 <input
                   type="text"
@@ -797,7 +797,7 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
                     </div>
                     <div>
                       <span className="text-[11px] text-slate-500">
-                        POL → POD
+                        선적항 → 도착항
                       </span>
                       <div className="font-medium text-slate-800">
                         {inv.port_of_loading} → {inv.port_of_discharge}
@@ -832,7 +832,7 @@ export function PoInvoiceTab({ caseData, onRefresh }: PoInvoiceTabProps) {
 
                   {/* Invoice Items Table */}
                   <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
-                    <table className="min-w-full divide-y divide-slate-100 text-left text-xs">
+                    <table className="whitespace-nowrap min-w-full divide-y divide-slate-100 text-left text-xs">
                       <thead className="bg-slate-50 font-semibold text-slate-600">
                         <tr>
                           <th className="px-3 py-2">Part Number</th>

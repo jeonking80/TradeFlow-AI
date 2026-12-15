@@ -74,10 +74,10 @@ export function ErpHealthBadge() {
 
   const label =
     state === "connected"
-      ? "ERP: Connected"
+      ? "ERP 연결됨"
       : state === "degraded"
-        ? "ERP: Degraded"
-        : "ERP: Checking";
+        ? "ERP 연결 불안정"
+        : "ERP 확인 중";
 
   return (
     <button
@@ -85,10 +85,10 @@ export function ErpHealthBadge() {
       onClick={() => void checkHealth()}
       title={
         latencyMs !== null
-          ? `Mock ERP healthcheck (${latencyMs}ms) — 클릭하여 새로고침`
-          : "Mock ERP 연결 상태 다시 확인"
+          ? `ERP 응답 시간 ${latencyMs}ms · 누르면 다시 확인합니다`
+          : "ERP 연결 상태 다시 확인"
       }
-      className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition hover:opacity-90 ${badgeStyle}`}
+      className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border px-3 py-1 text-xs font-medium transition hover:opacity-90 ${badgeStyle}`}
     >
       {state === "connected" ? (
         <span className="h-2 w-2 rounded-full bg-emerald-500" />
@@ -99,7 +99,7 @@ export function ErpHealthBadge() {
       )}
       <span>{label}</span>
       {state === "connected" && latencyMs !== null && (
-        <span className="hidden items-center gap-0.5 text-[11px] opacity-75 sm:inline-flex">
+        <span className="hidden items-center gap-0.5 text-[11px] opacity-75 xl:inline-flex">
           <Activity className="h-3 w-3" />
           {latencyMs}ms
         </span>

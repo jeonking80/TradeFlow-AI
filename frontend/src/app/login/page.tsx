@@ -100,8 +100,8 @@ export default function LoginPage() {
             견적·발주·상업송장까지 한 번에.
           </h2>
           <p className="text-sm leading-relaxed text-slate-400">
-            AI Agent는 12종의 허용된 조회·초안 도구만 호출하며, 마크업·마진
-            계산은 결정론적 Python 모듈(Decimal)이 담당합니다. 모든 최종 승인,
+            AI는 12종의 허용된 조회·초안 도구만 호출하며, 마크업·마진
+            계산은 AI가 아닌 서버 계산 모듈이 담당합니다. 모든 최종 승인,
             수주 확정, ERP 발주 등록은 권한이 검증된 담당자 화면에서만 실행됩니다.
           </p>
 
@@ -109,7 +109,7 @@ export default function LoginPage() {
             <div className="rounded-lg border border-slate-800 bg-slate-900/80 p-3.5">
               <div className="font-semibold text-white">Source of Truth 격리</div>
               <p className="mt-1 text-slate-400">
-                재고·단가·발주 원장은 독립 Mock ERP DB, 고객사·HS·원산지는 TradeFlow DB
+                재고·단가·발주 원장은 모의 ERP DB, 고객사·HS·원산지는 TradeFlow DB
               </p>
             </div>
             <div className="rounded-lg border border-slate-800 bg-slate-900/80 p-3.5">
@@ -139,7 +139,7 @@ export default function LoginPage() {
           <div className="rounded-2xl border border-slate-200 bg-white p-8 shadow-sm">
             <div>
               <h1 className="text-xl font-bold text-slate-900">
-                워크스페이스 로그인
+                로그인
               </h1>
               <p className="mt-1 text-sm text-slate-500">
                 담당자(STAFF) 또는 부서장(MANAGER) 계정으로 로그인하세요.

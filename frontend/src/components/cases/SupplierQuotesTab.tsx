@@ -226,7 +226,7 @@ export function SupplierQuotesTab({
       );
       await onRefresh();
     } catch (err) {
-      setSrfqError(formatApiError(err, "SRFQ 초안 생성에 실패했습니다."));
+      setSrfqError(formatApiError(err, "견적 요청서 만들기에 실패했습니다."));
     } finally {
       setCreatingSrfq(false);
     }
@@ -247,9 +247,9 @@ export function SupplierQuotesTab({
       });
       setSrfqMessage(
         status === "SENT_CONFIRMED"
-          ? "SRFQ 발송 완료(SENT_CONFIRMED)로 확인되었습니다."
+          ? "견적 요청서 발송을 확인했습니다."
           : status === "OVERDUE"
-            ? "기한 경과(OVERDUE)로 표시되고 독촉 이메일 초안이 생성되었습니다. (Overview 탭 이메일 초안에서 확인)"
+            ? "기한 경과로 표시하고 독촉 이메일 초안을 만들었습니다. 요청 내용 탭의 이메일 초안에서 확인할 수 있습니다."
             : "SRFQ가 취소되었습니다.",
       );
       await onRefresh();
@@ -369,11 +369,11 @@ export function SupplierQuotesTab({
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
           <div>
             <h3 className="text-sm font-bold text-slate-900">
-              1. 공급업체 견적 요청서 (SRFQ) 관리 ({caseData.supplier_rfqs.length}건)
+              1. 공급업체 견적 요청 ({caseData.supplier_rfqs.length}건)
             </h3>
             <p className="mt-0.5 text-xs text-slate-500">
-              재고 부족(`PROCUREMENT`) 품목에 대해 등록 공급업체별 영문 SRFQ
-              초안과 PDF를 생성합니다. (현재 PROCUREMENT 품목:{" "}
+              재고가 부족한 품목에 대해 공급업체별 영문 견적 요청서와 PDF를
+              만듭니다. (조달이 필요한 품목{" "}
               <strong>{procurementItems.length}건</strong>)
             </p>
           </div>
@@ -382,7 +382,7 @@ export function SupplierQuotesTab({
             className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-100"
           >
             <Upload className="h-3.5 w-3.5" />
-            공급업체 회신 PDF 업로드 (/documents)
+            공급업체 회신 견적서 올리기
             <ExternalLink className="h-3 w-3" />
           </Link>
         </div>
@@ -395,7 +395,7 @@ export function SupplierQuotesTab({
           <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
             <div>
               <label className="block text-[11px] font-semibold text-slate-700">
-                회신 기한 (Due Date, 선택)
+                회신 기한 (선택)
               </label>
               <input
                 type="date"
@@ -407,7 +407,7 @@ export function SupplierQuotesTab({
             </div>
             <div>
               <label className="block text-[11px] font-semibold text-slate-700">
-                특정 공급업체 코드 (쉼표 구분, 비우면 등록 전체)
+                공급업체 코드 (비우면 등록된 공급업체 전체)
               </label>
               <input
                 type="text"
@@ -434,7 +434,7 @@ export function SupplierQuotesTab({
           </div>
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
             <span className="text-[11px] text-slate-500">
-              가용재고 확인 후 PROCUREMENT 품목이 있을 때 SRFQ를 생성할 수
+              재고 조회 후 조달이 필요한 품목이 있을 때 견적 요청서를 만들 수
               있습니다.
             </span>
             <button
@@ -447,7 +447,7 @@ export function SupplierQuotesTab({
               ) : (
                 <FilePlus2 className="h-3.5 w-3.5" />
               )}
-              SRFQ 초안 생성
+              견적 요청서 초안 생성
             </button>
           </div>
         </form>
@@ -467,15 +467,15 @@ export function SupplierQuotesTab({
 
         {/* SRFQ List Table */}
         <div className="mt-4 overflow-x-auto rounded-lg border border-slate-200">
-          <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+          <table className="whitespace-nowrap min-w-full divide-y divide-slate-200 text-left text-xs">
             <thead className="bg-slate-50 font-semibold text-slate-600">
               <tr>
-                <th className="px-3 py-2.5">SRFQ No</th>
+                <th className="px-3 py-2.5">요청서 번호</th>
                 <th className="px-3 py-2.5">공급업체</th>
                 <th className="px-3 py-2.5">상태</th>
                 <th className="px-3 py-2.5">회신 기한</th>
                 <th className="px-3 py-2.5">발송 확인 시각</th>
-                <th className="px-3 py-2.5 text-right">액션</th>
+                <th className="px-3 py-2.5 text-right">작업</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 bg-white">
@@ -485,7 +485,7 @@ export function SupplierQuotesTab({
                     colSpan={6}
                     className="px-4 py-7 text-center text-xs text-slate-500"
                   >
-                    생성된 SRFQ가 없습니다. 상단에서 SRFQ 초안을 생성해 주세요.
+                    생성된 견적 요청서가 없습니다. 상단에서 견적 요청서 초안을 생성해 주세요.
                   </td>
                 </tr>
               ) : (
@@ -550,7 +550,7 @@ export function SupplierQuotesTab({
                                 onClick={() =>
                                   handleUpdateSrfqStatus(srfqId, "OVERDUE")
                                 }
-                                title="기한 경과(OVERDUE)로 마킹하고 영문 독촉 이메일 초안을 생성합니다 (Case 상태는 WAITING_SUPPLIER_QUOTES 유지)"
+                                title="기한 경과로 표시하고 영문 독촉 이메일 초안을 만듭니다"
                                 className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] font-semibold text-amber-800 transition hover:bg-amber-100 disabled:opacity-50"
                               >
                                 <Clock className="h-3 w-3" />
@@ -570,7 +570,7 @@ export function SupplierQuotesTab({
                             ) : (
                               <Download className="h-3 w-3" />
                             )}
-                            SRFQ PDF
+                            견적 요청서 PDF
                           </button>
                         </div>
                       </td>
@@ -588,11 +588,11 @@ export function SupplierQuotesTab({
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
           <div>
             <h3 className="text-sm font-bold text-slate-900">
-              2. 공급업체 회신 단가·납기 비교 매트릭스 ({displayQuotes.length}건)
+              2. 공급업체 회신 단가·납기 비교 ({displayQuotes.length}건)
             </h3>
             <p className="mt-0.5 text-xs text-slate-500">
-              결정론적 Python 비교 엔진: 총액 최저 → 납기 최단 순위 산출 및
-              마스터 원산지 불일치(`origin_mismatch_flag`) 자동 검출.
+              총액이 낮은 순, 같으면 납기가 짧은 순으로 순위를 매기고, 기준
+              정보와 원산지가 다른 품목을 표시합니다. 계산은 AI가 아닌 서버가 합니다.
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -612,7 +612,7 @@ export function SupplierQuotesTab({
               ) : (
                 <Scale className="h-3.5 w-3.5" />
               )}
-              결정론적 단가·납기 비교
+              단가·납기 비교하기
             </button>
           </div>
         </div>
@@ -631,9 +631,9 @@ export function SupplierQuotesTab({
               href="/documents"
               className="font-semibold text-sky-700 underline"
             >
-              문서 관리 (/documents)
+              문서 · 자동 접수
             </Link>
-            에서 `SUPPLIER_QUOTE` 문서를 업로드하고 OCR 검토를 확정해 주세요.
+            에서 공급업체 견적서를 올리고 검토를 확정해 주세요.
           </div>
         ) : (
           <div className="mt-4 space-y-4">
@@ -742,10 +742,10 @@ export function SupplierQuotesTab({
 
                     {/* Itemized quote breakdown */}
                     <div className="mt-3 overflow-x-auto rounded-lg border border-slate-200 bg-white">
-                      <table className="min-w-full divide-y divide-slate-100 text-left text-[11px]">
+                      <table className="whitespace-nowrap min-w-full divide-y divide-slate-100 text-left text-[11px]">
                         <thead className="bg-slate-50 font-semibold text-slate-600">
                           <tr>
-                            <th className="px-2.5 py-1.5">Part No</th>
+                            <th className="px-2.5 py-1.5">품번</th>
                             <th className="px-2.5 py-1.5 text-right">수량</th>
                             <th className="px-2.5 py-1.5 text-right">단가</th>
                             <th className="px-2.5 py-1.5 text-right">소계</th>
@@ -799,11 +799,11 @@ export function SupplierQuotesTab({
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h4 className="text-xs font-bold text-slate-900">
-                    3. 담당자 공급업체 선정 확정 (Human Only)
+                    3. 공급업체 선정 (담당자가 직접 결정)
                   </h4>
                   <p className="mt-0.5 text-[11px] text-slate-500">
-                    기본은 단일 공급업체(SINGLE) 선정이며, 필요 시 품목별 분할
-                    선정(SPLIT)으로 전환할 수 있습니다.
+                    기본은 한 공급업체에서 모두 구매하며, 필요하면 품목별로 나눠
+                    선정할 수 있습니다.
                   </p>
                 </div>
 
@@ -818,7 +818,7 @@ export function SupplierQuotesTab({
                         : "text-slate-600 hover:text-slate-900"
                     }`}
                   >
-                    단일 공급업체 (SINGLE)
+                    한 공급업체로
                   </button>
                   <button
                     type="button"
@@ -831,7 +831,7 @@ export function SupplierQuotesTab({
                     }`}
                   >
                     <Split className="h-3 w-3" />
-                    품목별 분할 (SPLIT)
+                    품목별로 나누기
                   </button>
                 </div>
               </div>
