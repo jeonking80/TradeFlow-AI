@@ -561,7 +561,7 @@ export default function KnowledgeSearchPage() {
             <div className="flex items-center gap-2">
               <BookOpen className="h-5 w-5 text-sky-600" />
               <h2 className="text-sm font-bold text-slate-900">
-                사내 규정 · 카탈로그 RAG 질의응답
+                사내 규정 · 카탈로그 질의응답
               </h2>
             </div>
             <p className="mt-1 text-xs leading-relaxed text-slate-500">

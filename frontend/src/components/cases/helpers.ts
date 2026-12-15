@@ -175,15 +175,15 @@ export const FULFILLMENT_BADGE_META: Record<
   { label: string; className: string }
 > = {
   INVENTORY: {
-    label: "INVENTORY (재고 출고)",
+    label: "재고 출고",
     className: "border-emerald-200 bg-emerald-50 text-emerald-800",
   },
   PROCUREMENT: {
-    label: "PROCUREMENT (조달 필요)",
+    label: "조달 필요",
     className: "border-amber-200 bg-amber-50 text-amber-800",
   },
   PENDING: {
-    label: "PENDING (미확인)",
+    label: "재고 미확인",
     className: "border-slate-200 bg-slate-100 text-slate-600",
   },
 };
@@ -193,7 +193,7 @@ export const SRFQ_STATUS_META: Record<
   { label: string; className: string }
 > = {
   DRAFT: {
-    label: "초안 (DRAFT)",
+    label: "초안",
     className: "border-slate-200 bg-slate-100 text-slate-700",
   },
   SENT_CONFIRMED: {
@@ -205,7 +205,7 @@ export const SRFQ_STATUS_META: Record<
     className: "border-emerald-200 bg-emerald-50 text-emerald-800",
   },
   OVERDUE: {
-    label: "기한 경과 (OVERDUE)",
+    label: "기한 경과",
     className: "border-rose-200 bg-rose-50 text-rose-800",
   },
   CANCELLED: {
@@ -267,10 +267,10 @@ export const PO_STATUS_META: Record<
 };
 
 export const EMAIL_DRAFT_TYPE_LABEL: Record<EmailDraftType, string> = {
-  SUPPLIER_RFQ: "공급업체 견적 요청 (SRFQ)",
-  SUPPLIER_REMINDER: "공급업체 회신 독촉 (Reminder)",
-  CUSTOMER_QUOTATION_REPLY: "고객 견적 회신 (Quotation Reply)",
-  CLARIFICATION_REQUEST: "고객 확인 요청 (Clarification)",
+  SUPPLIER_RFQ: "공급업체 견적 요청",
+  SUPPLIER_REMINDER: "공급업체 회신 독촉",
+  CUSTOMER_QUOTATION_REPLY: "고객 견적 회신",
+  CLARIFICATION_REQUEST: "고객 확인 요청",
 };
 
 export const AGENT_RUN_STATUS_META: Record<

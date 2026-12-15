@@ -66,7 +66,7 @@ interface DemoPromptChip {
 const QUICK_DEMO_PROMPTS: DemoPromptChip[] = [
   {
     id: "scenario-1",
-    label: "시나리오 1 · 표준 견적 (재고·SRFQ)",
+    label: "시나리오 1 · 표준 견적 (재고·견적 요청)",
     prompt:
       "Ocean Marine에서 요청한 견적서를 분석하고 재고와 공급업체 단가를 확인해서 영문 견적서를 만들어 줘.",
   },
@@ -114,7 +114,7 @@ function formatAgentError(err: unknown, fallback: string): string {
       err.code === "GEMINI_API_KEY_NOT_CONFIGURED" ||
       err.code === "LLM_NOT_CONFIGURED"
     ) {
-      return "AI 모델 API 키가 설정되지 않아 AI Agent를 실행할 수 없습니다. 시스템 환경 설정을 확인한 뒤 다시 시도해 주세요.";
+      return "AI 모델 API 키가 설정되지 않아 AI를 실행할 수 없습니다. 시스템 환경 설정을 확인한 뒤 다시 시도해 주세요.";
     }
     return err.message || fallback;
   }
@@ -196,7 +196,7 @@ function AgentConsoleContent() {
       }
     } catch (err) {
       setConsoleError(
-        formatAgentError(err, `Agent 실행(#${runId}) 상세를 불러오지 못했습니다.`),
+        formatAgentError(err, `AI 실행(#${runId}) 상세를 불러오지 못했습니다.`),
       );
     } finally {
       setActiveRunLoading(false);
@@ -230,7 +230,7 @@ function AgentConsoleContent() {
         }
       } catch (err) {
         setRunsError(
-          formatAgentError(err, "Agent 실행 이력을 불러오지 못했습니다."),
+          formatAgentError(err, "AI 실행 이력을 불러오지 못했습니다."),
         );
       } finally {
         setRunsLoading(false);
@@ -291,7 +291,7 @@ function AgentConsoleContent() {
       await Promise.all([loadRuns(), loadCases()]);
     } catch (err) {
       setConsoleError(
-        formatAgentError(err, "AI Agent 실행 중 오류가 발생했습니다."),
+        formatAgentError(err, "AI 실행 중 오류가 발생했습니다."),
       );
     } finally {
       setExecuting(false);
@@ -324,7 +324,7 @@ function AgentConsoleContent() {
       await Promise.all([loadRuns(), loadCases()]);
     } catch (err) {
       setConsoleError(
-        formatAgentError(err, "AI Agent 재개 중 오류가 발생했습니다."),
+        formatAgentError(err, "AI 재개 중 오류가 발생했습니다."),
       );
     } finally {
       setResumingHeader(false);
@@ -370,7 +370,7 @@ function AgentConsoleContent() {
           <div className="flex items-center justify-between border-b border-slate-100 pb-3">
             <div>
               <h2 className="text-sm font-bold text-slate-900">
-                Agent 실행 이력
+                AI 실행 이력
               </h2>
               <p className="text-[11px] text-slate-500">
                 단계별 일시정지 및 재개 실행 체인
@@ -457,7 +457,7 @@ function AgentConsoleContent() {
                   조건에 맞는 실행 이력이 없습니다
                 </p>
                 <p className="mt-1 text-[11px] leading-relaxed text-slate-500">
-                  우측 콘솔에서 거래 건을 선택하고 AI Agent를 실행해 보세요.
+                  우측 콘솔에서 거래 건을 선택하고 AI를 실행해 보세요.
                 </p>
               </div>
             ) : (
@@ -685,7 +685,7 @@ function AgentConsoleContent() {
               <div className="flex flex-col items-center justify-center py-16 text-center">
                 <Loader2 className="h-6 w-6 animate-spin text-sky-600" />
                 <p className="mt-2.5 text-xs font-medium text-slate-600">
-                  Agent 실행 상세 및 도구 호출 로그를 불러오는 중...
+                  AI 실행 상세 및 도구 호출 로그를 불러오는 중...
                 </p>
               </div>
             ) : !activeRun ? (
@@ -805,7 +805,7 @@ function AgentConsoleContent() {
                           ) : (
                             <Play className="h-3.5 w-3.5" />
                           )}
-                          Agent 재개
+                          AI 처리 재개
                         </button>
                       )}
                     </div>
@@ -824,7 +824,7 @@ function AgentConsoleContent() {
                     <div className="mt-3 rounded-lg border border-sky-200/80 bg-white px-3.5 py-3 text-xs leading-relaxed text-slate-800">
                       <div className="mb-1 flex items-center gap-1.5 text-[11px] font-bold text-sky-800">
                         <Bot className="h-3.5 w-3.5" />
-                        Agent 실행 요약
+                        AI 실행 요약
                       </div>
                       <p className="whitespace-pre-wrap">{activeSummary}</p>
                     </div>

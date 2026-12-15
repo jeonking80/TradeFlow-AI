@@ -99,7 +99,7 @@ export const ALLOWED_AGENT_TOOLS: AllowedToolDefinition[] = [
   {
     name: "request_supplier_quote",
     category: "DRAFT_ONLY",
-    description: "조달 필요 품목 공급업체 견적 요청서(SRFQ) 초안 생성",
+    description: "조달 필요 품목 공급업체 견적 요청서 초안 생성",
   },
   {
     name: "compare_supplier_quotes",

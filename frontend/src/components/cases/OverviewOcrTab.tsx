@@ -177,7 +177,7 @@ export function OverviewOcrTab({ caseData, onRefresh }: OverviewOcrTabProps) {
       await onRefresh();
     } catch (err) {
       setInventoryError(
-        formatApiError(err, "Mock ERP 가용재고 확인에 실패했습니다."),
+        formatApiError(err, "ERP 재고 조회에 실패했습니다."),
       );
     } finally {
       setCheckingInventory(false);
@@ -283,7 +283,7 @@ export function OverviewOcrTab({ caseData, onRefresh }: OverviewOcrTabProps) {
               href={`/agent?case_id=${caseData.id}`}
               className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400 bg-white px-3 py-1.5 text-xs font-semibold text-amber-900 transition hover:bg-amber-100"
             >
-              AI Agent 콘솔에서 응답
+              AI 업무처리 화면에서 응답
               <ExternalLink className="h-3.5 w-3.5" />
             </Link>
           </div>
@@ -295,7 +295,7 @@ export function OverviewOcrTab({ caseData, onRefresh }: OverviewOcrTabProps) {
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
           <div>
             <h3 className="text-sm font-bold text-slate-900">
-              거래 조건 및 부대비용 (Trade Terms &amp; Surcharge)
+              거래 조건과 부대비용
             </h3>
             <p className="mt-0.5 text-xs text-slate-500">
               인코텀즈, 선적/도착항, 요청 납기 및 CIF 운임·보험료 수동 부대비용을
@@ -318,7 +318,7 @@ export function OverviewOcrTab({ caseData, onRefresh }: OverviewOcrTabProps) {
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
             <div>
               <p className="font-semibold">
-                수동 부대비용 확정 필요 (requires_manual_surcharge)
+                부대비용 직접 입력 필요
               </p>
               <p className="mt-0.5 text-amber-800">
                 CIF 등 운임·보험료 발생 조건은 자동 계산되지 않습니다. 부대비용
@@ -346,7 +346,7 @@ export function OverviewOcrTab({ caseData, onRefresh }: OverviewOcrTabProps) {
             </div>
             <div>
               <label className="block text-xs font-semibold text-slate-700">
-                선적항 (Port of Loading)
+                선적항
               </label>
               <input
                 type="text"
@@ -358,7 +358,7 @@ export function OverviewOcrTab({ caseData, onRefresh }: OverviewOcrTabProps) {
             </div>
             <div>
               <label className="block text-xs font-semibold text-slate-700">
-                도착항 (Port of Discharge)
+                도착항
               </label>
               <input
                 type="text"
@@ -374,7 +374,7 @@ export function OverviewOcrTab({ caseData, onRefresh }: OverviewOcrTabProps) {
           <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
             <div>
               <label className="block text-xs font-semibold text-slate-700">
-                요청 납기 (일, days)
+                요청 납기 (일)
               </label>
               <input
                 type="number"
@@ -388,7 +388,7 @@ export function OverviewOcrTab({ caseData, onRefresh }: OverviewOcrTabProps) {
             </div>
             <div className="md:col-span-2">
               <label className="block text-xs font-semibold text-slate-700">
-                요청 납기 원문 (Requested Delivery Text)
+                고객이 적은 납기 표현
               </label>
               <input
                 type="text"
@@ -406,7 +406,7 @@ export function OverviewOcrTab({ caseData, onRefresh }: OverviewOcrTabProps) {
             <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
               <div>
                 <label className="block text-xs font-semibold text-slate-700">
-                  부대비용 금액 (Surcharge USD)
+                  부대비용 금액 (USD)
                 </label>
                 <input
                   type="text"
@@ -420,7 +420,7 @@ export function OverviewOcrTab({ caseData, onRefresh }: OverviewOcrTabProps) {
               </div>
               <div className="md:col-span-2">
                 <label className="block text-xs font-semibold text-slate-700">
-                  부대비용 산출 근거 / 메모 (Surcharge Note)
+                  부대비용 산출 근거
                 </label>
                 <input
                   type="text"
@@ -442,7 +442,7 @@ export function OverviewOcrTab({ caseData, onRefresh }: OverviewOcrTabProps) {
                   className="h-4 w-4 rounded border-slate-300 text-sky-600 focus:ring-sky-500"
                 />
                 <span>
-                  부대비용 확정 완료 (`surcharge_confirmed`)
+                  부대비용을 확정합니다
                 </span>
               </label>
               <button
@@ -480,17 +480,16 @@ export function OverviewOcrTab({ caseData, onRefresh }: OverviewOcrTabProps) {
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
           <div>
             <h3 className="text-sm font-bold text-slate-900">
-              요청 품목 및 ERP 가용재고 판정 ({caseData.items.length}건)
+              요청 품목과 재고 ({caseData.items.length}건)
             </h3>
             <p className="mt-0.5 text-xs text-slate-500">
-              품목 단위 판정: 가용재고 ≥ 요청수량이면 <strong>INVENTORY</strong>,
-              부족 시 부분 출고 없이 전량 <strong>PROCUREMENT</strong>로
-              분류됩니다.
+              품목별로 재고가 요청 수량 이상이면 <strong>재고 출고</strong>,
+              부족하면 부분 출고 없이 전량 <strong>조달</strong>로 분류합니다.
             </p>
           </div>
           <div className="flex items-center gap-2">
             <span
-              title="부분 출고 불가: 가용재고가 요청수량보다 부족하면 전량 조달(PROCUREMENT) 대상으로 판정됩니다."
+              title="부분 출고 불가: 가용재고가 요청수량보다 부족하면 전량 조달 대상으로 판정됩니다."
               className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-600"
             >
               <Info className="h-3 w-3 text-slate-400" />
@@ -507,7 +506,7 @@ export function OverviewOcrTab({ caseData, onRefresh }: OverviewOcrTabProps) {
               ) : (
                 <PackageCheck className="h-3.5 w-3.5" />
               )}
-              가용재고 확인 (Mock ERP)
+              ERP 재고 조회
             </button>
           </div>
         </div>
@@ -523,13 +522,13 @@ export function OverviewOcrTab({ caseData, onRefresh }: OverviewOcrTabProps) {
             <div className="flex items-center gap-2 font-medium">
               <CheckCircle2 className="h-4 w-4 shrink-0" />
               <span>
-                Mock ERP 가용재고 판정 완료 — 재고 출고(INVENTORY):{" "}
+                재고 조회 완료 · 재고 출고{" "}
                 <strong>{inventoryResult.inventory_item_count}건</strong> · 조달
-                필요(PROCUREMENT):{" "}
+                필요{" "}
                 <strong>{inventoryResult.procurement_item_count}건</strong>
                 {inventoryResult.all_items_in_stock
                   ? " (전 품목 재고 충족: 바로 견적 생성 가능)"
-                  : " (부족 품목 존재: Supplier Quotes 탭에서 SRFQ 진행 필요)"}
+                  : " (부족 품목 존재: 공급업체 견적 탭에서 견적 요청 필요)"}
               </span>
             </div>
           </div>
@@ -543,13 +542,13 @@ export function OverviewOcrTab({ caseData, onRefresh }: OverviewOcrTabProps) {
         )}
 
         <div className="mt-4 overflow-x-auto rounded-lg border border-slate-200">
-          <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+          <table className="whitespace-nowrap min-w-full divide-y divide-slate-200 text-left text-xs">
             <thead className="bg-slate-50 font-semibold text-slate-600">
               <tr>
                 <th className="px-3 py-2.5">#</th>
-                <th className="px-3 py-2.5">Part Number</th>
+                <th className="px-3 py-2.5">품번</th>
                 <th className="px-3 py-2.5">품목명 / 설명</th>
-                <th className="px-3 py-2.5">HS Code</th>
+                <th className="px-3 py-2.5">HS 코드</th>
                 <th className="px-3 py-2.5">원산지</th>
                 <th className="px-3 py-2.5 text-right">요청수량</th>
                 <th className="px-3 py-2.5 text-right">ERP 가용재고</th>
@@ -663,14 +662,14 @@ export function OverviewOcrTab({ caseData, onRefresh }: OverviewOcrTabProps) {
               연결된 업로드 문서 ({caseData.documents.length}건)
             </h3>
             <p className="mt-0.5 text-xs text-slate-500">
-              OCR/LLM 구조화 추출 원본 및 검토 상태입니다.
+              AI가 내용을 읽어 낸 원본 문서와 검토 상태입니다.
             </p>
           </div>
           <Link
             href="/documents"
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-50"
           >
-            문서 &amp; OCR 관리로 이동
+            문서 화면에서 보기
             <ExternalLink className="h-3.5 w-3.5" />
           </Link>
         </div>
@@ -710,12 +709,21 @@ export function OverviewOcrTab({ caseData, onRefresh }: OverviewOcrTabProps) {
                         <span className="font-semibold text-slate-900">
                           {docName}
                         </span>
-                        <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[10px] text-slate-700">
-                          {doc.document_type}
+                        <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-700">
+                          {{
+                            CUSTOMER_RFQ: "고객 견적 요청서",
+                            SUPPLIER_QUOTE: "공급업체 견적서",
+                          }[doc.document_type as string] ?? doc.document_type}
                         </span>
                         {doc.extraction_method && (
-                          <span className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] text-slate-500">
-                            {doc.extraction_method}
+                          <span className="rounded border border-slate-200 bg-white px-1.5 py-0.5 text-[10px] text-slate-500">
+                            {{
+                              PLAIN_TEXT: "텍스트",
+                              PYMUPDF: "PDF 텍스트",
+                              TESSERACT_OCR: "OCR 인식",
+                              OPENPYXL: "엑셀",
+                            }[doc.extraction_method as string] ??
+                              doc.extraction_method}
                           </span>
                         )}
                         {doc.ocr_confidence !== null &&
@@ -737,7 +745,9 @@ export function OverviewOcrTab({ caseData, onRefresh }: OverviewOcrTabProps) {
                               : "bg-amber-50 text-amber-800"
                           }`}
                         >
-                          {doc.review_status}
+                          {doc.review_status === "CONFIRMED"
+                            ? "검토 완료"
+                            : "검토 필요"}
                         </span>
                       </div>
                       <div className="mt-0.5 text-[11px] text-slate-400">
@@ -774,12 +784,12 @@ export function OverviewOcrTab({ caseData, onRefresh }: OverviewOcrTabProps) {
               영문 이메일 초안 ({caseData.email_drafts.length}건)
             </h3>
             <p className="mt-0.5 text-xs text-slate-500">
-              실제 외부 이메일 발송은 MVP 범위에서 제외됩니다. 생성된 영문
-              초안을 복사하여 메일 클라이언트에서 발송해 주세요.
+              이 시스템은 이메일을 직접 보내지 않습니다. 초안을 복사해 사용하는
+              메일에서 보내 주세요.
             </p>
           </div>
           <span className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[11px] font-medium text-slate-600">
-            실제 발송 제외 (Draft Only)
+            초안만 작성
           </span>
         </div>
 
@@ -835,7 +845,7 @@ export function OverviewOcrTab({ caseData, onRefresh }: OverviewOcrTabProps) {
               caseData.supplier_rfqs.length > 0 ? (
                 <div className="w-full">
                   <label className="block text-[11px] font-semibold text-slate-700">
-                    연결 SRFQ (선택)
+                    연결할 견적 요청서 (선택)
                   </label>
                   <select
                     value={draftSrfqId}
@@ -907,7 +917,7 @@ export function OverviewOcrTab({ caseData, onRefresh }: OverviewOcrTabProps) {
         {caseData.email_drafts.length === 0 ? (
           <div className="mt-4 rounded-lg border border-dashed border-slate-200 bg-slate-50/70 p-5 text-center text-xs text-slate-500">
             생성된 영문 이메일 초안이 없습니다. 위 양식에서 초안을 생성하거나
-            SRFQ 생성/견적 승인 시 자동 생성된 초안을 확인할 수 있습니다.
+            견적 요청서를 만들거나 견적을 승인하면 자동 생성된 초안을 확인할 수 있습니다.
           </div>
         ) : (
           <div className="mt-4 space-y-3">
@@ -919,8 +929,8 @@ export function OverviewOcrTab({ caseData, onRefresh }: OverviewOcrTabProps) {
                 <div className="flex flex-wrap items-start justify-between gap-2">
                   <div className="space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="rounded border border-sky-200 bg-sky-50 px-2 py-0.5 font-mono text-[10px] font-semibold text-sky-800">
-                        {draft.draft_type}
+                      <span className="rounded border border-sky-200 bg-sky-50 px-2 py-0.5 text-[10px] font-semibold text-sky-800">
+                        {EMAIL_DRAFT_TYPE_LABEL[draft.draft_type] ?? draft.draft_type}
                       </span>
                       <span className="text-xs font-bold text-slate-900">
                         {draft.subject}

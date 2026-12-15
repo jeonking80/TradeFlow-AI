@@ -358,7 +358,7 @@ export default function SystemPage() {
     } catch (err) {
       setErpHealth({
         status: "disconnected",
-        error: formatError(err, "Mock ERP 연결 상태를 확인할 수 없습니다."),
+        error: formatError(err, "모의 ERP 연결 상태를 확인할 수 없습니다."),
       });
       setErpHealthLatencyFallback(null);
     } finally {
@@ -416,7 +416,7 @@ export default function SystemPage() {
       await Promise.all([loadErpHealth(), loadSyncLogs()]);
     } catch (err) {
       setSyncActionError(
-        formatError(err, "Mock ERP 마스터 동기화 실행 중 오류가 발생했습니다."),
+        formatError(err, "모의 ERP 마스터 동기화 실행 중 오류가 발생했습니다."),
       );
       await loadSyncLogs();
     } finally {
@@ -445,7 +445,7 @@ export default function SystemPage() {
       const activeRule = getActivePoFaultRule(updated);
       if (activeRule && activeRule.remaining_failures > 0) {
         setFaultSimMessage(
-          `다음 발주 등록 ${activeRule.remaining_failures}회 ${activeRule.status_code} 장애가 예약되었습니다. 거래 건 상세에서 발주서를 생성한 뒤 동일 멱등키 재시도를 테스트할 수 있습니다.`,
+          `다음 발주 등록 ${activeRule.remaining_failures}회 ${activeRule.status_code} 장애가 예약되었습니다. 거래 건 상세에서 발주서를 생성한 뒤 같은 중복 방지 키 재시도를 테스트할 수 있습니다.`,
         );
       } else {
         setFaultSimMessage(
@@ -747,7 +747,7 @@ export default function SystemPage() {
               <div>
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 text-[11px] font-semibold text-sky-800">
-                    시연용 Mock ERP 서버
+                    시연용 모의 ERP 서버
                   </span>
                   {erpHealthLoading && !erpHealth ? (
                     <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[11px] font-medium text-slate-600">
@@ -773,11 +773,11 @@ export default function SystemPage() {
                   )}
                 </div>
                 <h2 className="mt-2.5 text-base font-bold text-slate-900">
-                  독립 Mock ERP 연동 상태 및 마스터 동기화
+                  모의 ERP 연동 상태 및 마스터 동기화
                 </h2>
                 <p className="mt-1 text-xs text-slate-500">
-                  실제 상용 ERP가 아닌 포트폴리오 시연용 독립 Mock ERP 서비스와
-                  API 인증 및 UUID 멱등키(중복 방지) 기반으로 통신합니다.
+                  실제 상용 ERP가 아닌 포트폴리오 시연용 모의 ERP 서비스와
+                  API 인증 및 중복 방지 키를 사용해 통신합니다.
                 </p>
                 {(erpHealth?.error ||
                   (typeof erpHealth?.details?.error === "string" &&
@@ -860,7 +860,7 @@ export default function SystemPage() {
                   </div>
                   <p className="text-xs text-slate-600">
                     ERP 발주 등록 시 일시적 503 장애를 의도적으로 발생시킨 뒤,
-                    동일 멱등키 기반 재시도 시 중복 발주 없이 안전하게 복구되는
+                    같은 중복 방지 키로 재시도 시 중복 발주 없이 안전하게 복구되는
                     흐름을 검증할 수 있습니다.
                   </p>
                 </div>
@@ -979,7 +979,7 @@ export default function SystemPage() {
               )}
 
               <div className="overflow-x-auto rounded-lg border border-slate-200">
-                <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+                <table className="whitespace-nowrap min-w-full divide-y divide-slate-200 text-left text-xs">
                   <thead className="bg-slate-50 font-semibold text-slate-600">
                     <tr>
                       <th className="px-4 py-3">일시</th>
@@ -987,7 +987,7 @@ export default function SystemPage() {
                       <th className="px-4 py-3">상태</th>
                       <th className="px-4 py-3">응답 코드</th>
                       <th className="px-4 py-3">지연 (ms)</th>
-                      <th className="px-4 py-3">멱등키 (중복 방지)</th>
+                      <th className="px-4 py-3">중복 방지 키</th>
                       <th className="px-4 py-3">오류 / 대상</th>
                       <th className="px-4 py-3 text-right">작업</th>
                     </tr>
@@ -1392,7 +1392,7 @@ export default function SystemPage() {
 
               {/* Users Table */}
               <div className="overflow-x-auto rounded-lg border border-slate-200">
-                <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+                <table className="whitespace-nowrap min-w-full divide-y divide-slate-200 text-left text-xs">
                   <thead className="bg-slate-50 font-semibold text-slate-600">
                     <tr>
                       <th className="px-4 py-3">ID</th>

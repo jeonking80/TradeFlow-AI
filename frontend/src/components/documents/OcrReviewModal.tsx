@@ -1024,7 +1024,7 @@ export function OcrReviewModal({
                     <div className="flex items-center justify-between">
                       <div>
                         <h3 className="text-sm font-bold text-slate-900">
-                          고객 RFQ 추출 데이터 검수 (Human Review)
+                          고객 RFQ 추출 데이터 검수
                         </h3>
                         <p className="text-[11px] text-slate-500">
                           수정 후 확정 저장 시 거래 건(`rfq_cases` /
@@ -1262,7 +1262,7 @@ export function OcrReviewModal({
                           </span>
                           <span className="text-amber-800">
                             {" "}
-                            — 검토 후 확정하거나 AI Agent에서 유사 품목 후보를
+                            — 검토 후 확정하거나 AI 업무처리에서 유사 품목 후보를
                             선택하세요.
                           </span>
                         </div>
@@ -1286,7 +1286,7 @@ export function OcrReviewModal({
                       </div>
 
                       <div className="overflow-x-auto rounded-lg border border-slate-200">
-                        <table className="min-w-full divide-y divide-slate-200 text-xs">
+                        <table className="whitespace-nowrap min-w-full divide-y divide-slate-200 text-xs">
                           <thead className="bg-slate-50 text-[11px] font-semibold text-slate-600">
                             <tr>
                               <th className="w-10 px-2 py-2 text-center">#</th>
@@ -1356,7 +1356,7 @@ export function OcrReviewModal({
                                           title={
                                             partCell.uncertain?.reason ||
                                             (isUnmatchedPart
-                                              ? "DB 미등록/불일치 품번 — 검토 후 확정하거나 AI Agent에서 유사 품목 후보를 선택하세요."
+                                              ? "DB 미등록/불일치 품번 — 검토 후 확정하거나 AI 업무처리에서 유사 품목 후보를 선택하세요."
                                               : undefined)
                                           }
                                           placeholder="HP-200"
@@ -1463,7 +1463,7 @@ export function OcrReviewModal({
                   <>
                     <div>
                       <h3 className="text-sm font-bold text-slate-900">
-                        공급업체 회신 견적 검수 (Human Review)
+                        공급업체 회신 견적 검수
                       </h3>
                       <p className="text-[11px] text-slate-500">
                         단가(USD)·납기(`lead_time_days`)·원산지(`quoted_origin`)를
@@ -1633,7 +1633,7 @@ export function OcrReviewModal({
                       </div>
 
                       <div className="overflow-x-auto rounded-lg border border-slate-200">
-                        <table className="min-w-full divide-y divide-slate-200 text-xs">
+                        <table className="whitespace-nowrap min-w-full divide-y divide-slate-200 text-xs">
                           <thead className="bg-slate-50 text-[11px] font-semibold text-slate-600">
                             <tr>
                               <th className="w-8 px-1.5 py-2 text-center">#</th>

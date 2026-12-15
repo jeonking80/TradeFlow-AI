@@ -171,7 +171,7 @@ function formatResumeError(err: unknown, fallback: string): string {
       err.code === "GEMINI_API_KEY_NOT_CONFIGURED" ||
       err.code === "LLM_NOT_CONFIGURED"
     ) {
-      return "AI 모델 API 키가 설정되지 않아 Agent를 재개할 수 없습니다. 시스템 환경 설정을 확인해 주세요.";
+      return "AI 모델 API 키가 설정되지 않아 AI 처리를 재개할 수 없습니다. 시스템 환경 설정을 확인해 주세요.";
     }
     return err.message || fallback;
   }
@@ -441,7 +441,7 @@ export function HumanPauseCard({
       onCaseUpdated?.();
       onResumed(nextRun);
     } catch (err) {
-      setCardError(formatResumeError(err, "Agent 재개에 실패했습니다."));
+      setCardError(formatResumeError(err, "AI 처리 재개에 실패했습니다."));
     } finally {
       setSubmitting(false);
     }
@@ -464,15 +464,15 @@ export function HumanPauseCard({
                 </h4>
                 {srfqCount !== null && quoteCount !== null && (
                   <span className="rounded-full border border-sky-200 bg-white px-2 py-0.5 font-mono text-[10px] font-semibold text-sky-800">
-                    SRFQ {srfqCount}건 · 회신 {quoteCount}건
+                    견적 요청서 {srfqCount}건 · 회신 {quoteCount}건
                   </span>
                 )}
               </div>
               <p className="mt-1 text-xs leading-relaxed text-sky-900">
-                부족 품목에 대한 공급업체 견적 요청서(SRFQ) 초안이 생성되어
-                Agent가 일시정지되었습니다. 거래 건 상세의{" "}
+                부족 품목에 대한 공급업체 견적 요청서 초안이 생성되어
+                AI 처리가 일시정지되었습니다. 거래 건 상세의{" "}
                 <strong>공급업체 견적</strong> 탭에서 회신 견적서를 업로드 및
-                선정한 뒤 Agent를 재개하세요.
+                선정한 뒤 AI 처리를 재개하세요.
               </p>
             </div>
           </div>
@@ -503,7 +503,7 @@ export function HumanPauseCard({
               ) : (
                 <Play className="h-3.5 w-3.5" />
               )}
-              현재 DB 상태로 Agent 재개
+              이어서 진행
             </button>
           </div>
         </div>
@@ -561,7 +561,7 @@ export function HumanPauseCard({
               ) : (
                 <Play className="h-3.5 w-3.5" />
               )}
-              현재 DB 상태로 Agent 재개
+              이어서 진행
             </button>
           </div>
           {cardError && (
@@ -607,7 +607,7 @@ export function HumanPauseCard({
             "30% Advance, 70% Prior to Shipment",
           notes:
             customerDetail.notes ||
-            "Agent Console에서 신규 거래처 결제 조건 확인 후 승인",
+            "AI 업무처리 화면에서 신규 거래처 결제 조건 확인 후 승인",
         };
         const approved = await apiFetch<Customer>(
           `/api/v1/customers/${cid}/approve`,
@@ -618,7 +618,7 @@ export function HumanPauseCard({
         );
         setCustomerDetail({ ...customerDetail, ...approved });
         setCardNotice(
-          `고객사 '${approved.company_name}'가 ACTIVE 상태로 승인되었습니다. 이제 '확인 완료 및 Agent 재개'를 클릭하세요.`,
+          `고객사 '${approved.company_name}'가 ACTIVE 상태로 승인되었습니다. 이제 '확인 완료 및 AI 처리 재개'를 클릭하세요.`,
         );
         onCaseUpdated?.();
       } catch (err) {
@@ -677,7 +677,7 @@ export function HumanPauseCard({
         await loadContext();
         onCaseUpdated?.();
         setCardError(
-          `담당자 응답은 저장되었으나 Agent 재개 중 오류가 발생했습니다 — ${formatResumeError(err, "Agent 재개 실패")}`,
+          `담당자 응답은 저장되었으나 AI 처리 재개 중 오류가 발생했습니다 — ${formatResumeError(err, "AI 처리 재개 실패")}`,
         );
       } finally {
         setSubmitting(false);
@@ -843,7 +843,7 @@ export function HumanPauseCard({
                   ) : (
                     <Play className="h-3.5 w-3.5" />
                   )}
-                  선택 후 Agent 재개
+                  선택 후 AI 처리 재개
                 </button>
               </div>
             </div>
@@ -923,7 +923,7 @@ export function HumanPauseCard({
                                   : null,
                               ]
                                 .filter(Boolean)
-                                .join(" · ") || "Mock ERP 등록 공급업체"}
+                                .join(" · ") || "모의 ERP 등록 공급업체"}
                             </div>
                           </div>
                         </label>
@@ -960,7 +960,7 @@ export function HumanPauseCard({
                           responseNote.trim() ||
                           `지정 공급업체: ${selectedSupplierCodes.join(", ")}`,
                       },
-                      `담당자가 공급업체(${selectedSupplierCodes.join(", ")})를 지정했습니다. 해당 공급업체로 견적 요청서(SRFQ)를 생성하고 후속 단계를 진행해 주세요.`,
+                      `담당자가 공급업체(${selectedSupplierCodes.join(", ")})를 지정했습니다. 해당 공급업체로 견적 요청서를 생성하고 후속 단계를 진행해 주세요.`,
                     )
                   }
                   className="inline-flex items-center gap-1.5 rounded-lg bg-[#0f172a] px-4 py-2 text-xs font-semibold text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-50"
@@ -970,7 +970,7 @@ export function HumanPauseCard({
                   ) : (
                     <Play className="h-3.5 w-3.5" />
                   )}
-                  공급업체 지정 후 Agent 재개
+                  공급업체 지정 후 AI 처리 재개
                 </button>
               </div>
             </div>
@@ -1096,7 +1096,7 @@ export function HumanPauseCard({
                   title={
                     isDraftNewCustomer
                       ? "먼저 MANAGER가 고객사를 ACTIVE 상태로 승인해야 합니다"
-                      : "신규 거래처 확인 완료 후 Agent를 재개합니다"
+                      : "신규 거래처 확인 완료 후 AI 처리를 재개합니다"
                   }
                   onClick={() =>
                     void handleAnswerAndResume(
@@ -1123,7 +1123,7 @@ export function HumanPauseCard({
                   ) : (
                     <Play className="h-3.5 w-3.5" />
                   )}
-                  확인 완료 및 Agent 재개
+                  확인 완료 및 AI 처리 재개
                 </button>
               </div>
             </div>
@@ -1191,7 +1191,7 @@ export function HumanPauseCard({
                     ) : (
                       <Play className="h-3.5 w-3.5" />
                     )}
-                    응답 후 Agent 재개
+                    응답 후 AI 처리 재개
                   </button>
                 </div>
               </div>
@@ -1222,7 +1222,7 @@ export function HumanPauseCard({
           <PauseCircle className="mt-0.5 h-5 w-5 shrink-0 text-amber-700" />
           <div>
             <h4 className="text-xs font-bold text-amber-950">
-              Agent 실행 일시정지 (
+              AI 실행 일시정지 (
               {formatAgentStopReason(run.stop_reason) ?? "일시정지"})
             </h4>
             <p className="mt-0.5 text-xs text-amber-900">
@@ -1242,7 +1242,7 @@ export function HumanPauseCard({
           ) : (
             <Play className="h-3.5 w-3.5" />
           )}
-          현재 DB 상태로 Agent 재개
+          이어서 진행
         </button>
       </div>
       {cardError && (
