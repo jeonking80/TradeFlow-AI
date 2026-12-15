@@ -1,4 +1,4 @@
-"""ORM models package exporting all 24 TradeFlow tables and enums."""
+"""ORM models package exporting all 25 TradeFlow tables and enums."""
 
 from app.db import Base
 from app.models.agent import AgentRun, AgentToolCall, EmailDraft, PendingClarification
@@ -39,6 +39,7 @@ from app.models.operations import (
     ErpSyncLog,
     KnowledgeChunk,
     KnowledgeDocument,
+    RagQueryAuditLog,
     SystemSetting,
 )
 from app.models.procurement import SupplierQuote, SupplierQuoteItem, SupplierRfq
@@ -91,6 +92,7 @@ __all__ = [
     "Quotation",
     "QuotationItem",
     "QuotationStatus",
+    "RagQueryAuditLog",
     "ReviewStatus",
     "RfqCase",
     "RfqCaseItem",

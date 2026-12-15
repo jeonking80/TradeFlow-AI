@@ -34,6 +34,11 @@ from app.config import Settings, get_settings
 from app.core.errors import LlmUnavailableError
 from app.models.operations import SystemSetting
 from app.services.ocr_service import OcrResult
+from app.services.pii_masking import (
+    PiiMasker,
+    is_pii_masking_enabled,
+    restore_pii_in_structure,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -475,10 +480,13 @@ class GeminiStructuredExtractor:
         document_type: ExtractionDocumentType,
         schema_cls: type[BaseModel],
         model_name: str | None = None,
+        pii_masking_enabled: bool = True,
     ) -> BaseModel:
         client = self._get_client()
         target_model = model_name or self._default_model
-        wrapped_doc = wrap_untrusted_document(raw_text)
+        masker: PiiMasker | None = PiiMasker() if pii_masking_enabled else None
+        outbound_text = masker.mask_text(raw_text) if masker is not None else raw_text
+        wrapped_doc = wrap_untrusted_document(outbound_text)
         user_prompt = (
             f"Extract structured fields for document_type={document_type} from the following "
             f"untrusted document text:\n\n{wrapped_doc}"
@@ -512,16 +520,27 @@ class GeminiStructuredExtractor:
                 details={"provider": "google-genai", "model": target_model},
             ) from exc
 
+        parsed_model: BaseModel | None = None
         try:
             raw_json_text = getattr(response, "text", None)
             if isinstance(raw_json_text, str) and raw_json_text.strip():
-                return schema_cls.model_validate_json(raw_json_text)
+                parsed_model = schema_cls.model_validate_json(raw_json_text)
+            else:
+                parsed = getattr(response, "parsed", None)
+                if parsed is not None:
+                    if isinstance(parsed, BaseModel):
+                        parsed_model = schema_cls.model_validate(parsed.model_dump())
+                    else:
+                        parsed_model = schema_cls.model_validate(parsed)
 
-            parsed = getattr(response, "parsed", None)
-            if parsed is not None:
-                if isinstance(parsed, BaseModel):
-                    return schema_cls.model_validate(parsed.model_dump())
-                return schema_cls.model_validate(parsed)
+            if parsed_model is not None:
+                if masker is not None and masker.token_map:
+                    restored_payload = restore_pii_in_structure(
+                        parsed_model.model_dump(),
+                        masker.token_map,
+                    )
+                    return schema_cls.model_validate(restored_payload)
+                return parsed_model
         except PydanticValidationError as exc:
             logger.warning(
                 "Gemini structured extraction schema validation failed "
@@ -556,12 +575,14 @@ class GeminiStructuredExtractor:
         raw_text: str,
         *,
         model_name: str | None = None,
+        pii_masking_enabled: bool = True,
     ) -> CustomerRfqExtracted:
         result = self._invoke_structured(
             raw_text=raw_text,
             document_type="CUSTOMER_RFQ",
             schema_cls=CustomerRfqExtracted,
             model_name=model_name,
+            pii_masking_enabled=pii_masking_enabled,
         )
         assert isinstance(result, CustomerRfqExtracted)
         return result
@@ -571,12 +592,14 @@ class GeminiStructuredExtractor:
         raw_text: str,
         *,
         model_name: str | None = None,
+        pii_masking_enabled: bool = True,
     ) -> SupplierQuoteExtracted:
         result = self._invoke_structured(
             raw_text=raw_text,
             document_type="SUPPLIER_QUOTE",
             schema_cls=SupplierQuoteExtracted,
             model_name=model_name,
+            pii_masking_enabled=pii_masking_enabled,
         )
         assert isinstance(result, SupplierQuoteExtracted)
         return result
@@ -771,23 +794,53 @@ class DocumentExtractionService:
         document_type: ExtractionDocumentType,
         ocr_result: OcrResult,
         db: Session | None = None,
+        pii_masking_enabled: bool | None = None,
     ) -> DocumentAnalysisResult:
-        """Analyze extracted document text safely with prompt injection detection."""
+        """Analyze extracted document text safely with prompt injection detection & PII masking."""
         injection_warning = detect_prompt_injection(ocr_result.raw_text)
         model_name = load_gemini_model_setting(db)
         threshold = load_ocr_confidence_threshold(db)
+        masking_enabled = (
+            is_pii_masking_enabled(db) if pii_masking_enabled is None else pii_masking_enabled
+        )
 
         extracted: CustomerRfqExtracted | SupplierQuoteExtracted
-        if document_type == "CUSTOMER_RFQ":
-            extracted = self.extractor.extract_customer_rfq(
-                ocr_result.raw_text,
-                model_name=model_name,
-            )
+        if isinstance(self.extractor, GeminiStructuredExtractor):
+            if document_type == "CUSTOMER_RFQ":
+                extracted = self.extractor.extract_customer_rfq(
+                    ocr_result.raw_text,
+                    model_name=model_name,
+                    pii_masking_enabled=masking_enabled,
+                )
+            else:
+                extracted = self.extractor.extract_supplier_quote(
+                    ocr_result.raw_text,
+                    model_name=model_name,
+                    pii_masking_enabled=masking_enabled,
+                )
         else:
-            extracted = self.extractor.extract_supplier_quote(
-                ocr_result.raw_text,
-                model_name=model_name,
+            masker = PiiMasker() if masking_enabled else None
+            outbound_text = (
+                masker.mask_text(ocr_result.raw_text)
+                if masker is not None
+                else ocr_result.raw_text
             )
+            if document_type == "CUSTOMER_RFQ":
+                extracted = self.extractor.extract_customer_rfq(
+                    outbound_text,
+                    model_name=model_name,
+                )
+            else:
+                extracted = self.extractor.extract_supplier_quote(
+                    outbound_text,
+                    model_name=model_name,
+                )
+            if masker is not None and masker.token_map:
+                restored_payload = restore_pii_in_structure(
+                    extracted.model_dump(),
+                    masker.token_map,
+                )
+                extracted = type(extracted).model_validate(restored_payload)
 
         uncertain_fields, missing_fields, is_uncertain, requires_manual_surcharge = (
             evaluate_extraction_quality(

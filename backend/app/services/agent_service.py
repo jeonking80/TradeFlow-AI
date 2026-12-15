@@ -55,6 +55,7 @@ from app.services.extraction_service import (
     DocumentExtractionService,
     load_gemini_model_setting,
 )
+from app.services.pii_masking import PiiMasker, is_pii_masking_enabled
 from app.services.pricing_service import (
     format_money,
     format_money_optional,
@@ -871,6 +872,8 @@ def run_agent(
     db.refresh(run)
     run_id = run.id
 
+    pii_masker: PiiMasker | None = PiiMasker() if is_pii_masking_enabled(db) else None
+
     tool_declarations = build_gemini_tool_declarations()
     snapshot = build_case_context_snapshot(
         db,
@@ -883,6 +886,8 @@ def run_agent(
         "appropriate allowlisted tools according to TradeFlow AI policies.\n\n"
         f"CURRENT_DB_SNAPSHOT_JSON:\n{json.dumps(snapshot, ensure_ascii=False, indent=2)}"
     )
+    if pii_masker is not None:
+        initial_user_message = pii_masker.mask_text(initial_user_message)
     messages: list[dict[str, Any]] = [{"role": "user", "text": initial_user_message}]
 
     ctx = ToolExecutionContext(
@@ -915,6 +920,12 @@ def run_agent(
             if turn.model_name:
                 model_name = turn.model_name
 
+            restored_turn_text = (
+                pii_masker.restore_text(turn.text)
+                if (pii_masker is not None and turn.text is not None)
+                else turn.text
+            )
+
             if not turn.tool_calls:
                 current_case_status: CaseStatus | None = None
                 if case is not None:
@@ -936,7 +947,7 @@ def run_agent(
                     final_status = AgentRunStatus.COMPLETED.value
                     final_stop_reason = AgentStopReason.COMPLETED.value
 
-                trimmed_text = (turn.text or "").strip()
+                trimmed_text = (restored_turn_text or "").strip()
                 if trimmed_text:
                     final_summary = trimmed_text
                 elif final_status == AgentRunStatus.PAUSED.value:
@@ -971,11 +982,16 @@ def run_agent(
                     break
 
                 step_count += 1
+                exec_args = (
+                    pii_masker.restore_structure(call.args)
+                    if pii_masker is not None
+                    else call.args
+                )
                 outcome = execute_agent_tool(
                     ctx,
                     step_no=step_count,
                     tool_name=call.tool_name,
-                    raw_args=call.args,
+                    raw_args=exec_args,
                 )
                 if outcome.status == "BLOCKED":
                     blocked_count += 1
@@ -1012,6 +1028,8 @@ def run_agent(
                                         _wrap_untrusted_structure(entry, max_length=600)
                                     )
                             response_for_llm[list_key] = sanitized_entries
+                if pii_masker is not None:
+                    response_for_llm = pii_masker.mask_structure(response_for_llm)
                 tool_response_entries.append(
                     {
                         "tool_name": call.tool_name,
@@ -1024,7 +1042,7 @@ def run_agent(
                     final_summary = _derive_default_summary(
                         stop_reason=final_stop_reason,
                         last_outcome=outcome,
-                        llm_text=turn.text,
+                        llm_text=restored_turn_text,
                     )
                     stopped_early = True
                     break
@@ -1034,7 +1052,7 @@ def run_agent(
                     final_summary = _derive_default_summary(
                         stop_reason=final_stop_reason,
                         last_outcome=outcome,
-                        llm_text=turn.text,
+                        llm_text=restored_turn_text,
                     )
                     stopped_early = True
                     break

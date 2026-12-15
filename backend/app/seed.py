@@ -77,6 +77,12 @@ CANONICAL_SYSTEM_SETTINGS: list[tuple[str, Any, str]] = [
         "gemini-3.5-flash-lite",
         "Default Gemini LLM model identifier",
     ),
+    (
+        "llm_pii_masking_enabled",
+        True,
+        "Mask emails, phone numbers, and bank accounts before sending text "
+        "to external LLM/embedding APIs",
+    ),
 ]
 
 DEMO_CUSTOMERS: tuple[dict[str, Any], ...] = (

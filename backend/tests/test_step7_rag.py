@@ -635,7 +635,7 @@ def test_rag_query_grounded_citations_and_hallucination_blocking(
         )
         assert resp.status_code == 201, resp.text
 
-    # 1) Out-of-domain query -> has_sufficient_evidence=False, citations=[], closest hint, 0 LLM!
+    # 1) Out-of-domain query -> insufficient evidence, no closest hint (<0.50), 0 LLM!
     ood = client.post(
         "/api/v1/knowledge/query",
         headers=_auth_header(staff_token),
@@ -645,14 +645,12 @@ def test_rag_query_grounded_citations_and_hallucination_blocking(
     ood_body = ood.json()
     assert ood_body["has_sufficient_evidence"] is False
     assert ood_body["citations"] == []
-    assert ood_body["answer"].startswith(INSUFFICIENT_EVIDENCE_ANSWER)
+    assert ood_body["answer"] == INSUFFICIENT_EVIDENCE_ANSWER
     assert ood_body["applied_threshold"] == 0.70
     assert ood_body["top_similarity"] is not None
-    assert ood_body["top_similarity"] < 0.70
-    assert ood_body["closest_document_title"] is not None
-    assert ood_body["closest_document_name"] is not None
-    assert ood_body["closest_document_name"].endswith(".pdf")
-    assert ood_body["closest_document_title"] in ood_body["answer"]
+    assert ood_body["top_similarity"] < 0.50
+    assert ood_body["closest_document_title"] is None
+    assert ood_body["closest_document_name"] is None
     assert len(ans_driver.calls) == 0  # CRITICAL: LLM was NEVER called!
 
     # 2) In-domain query (new customer payment terms) -> exact document & page citation

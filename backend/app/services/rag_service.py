@@ -26,6 +26,7 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -48,13 +49,19 @@ from app.core.errors import (
 )
 from app.models.enums import KnowledgeCategory, KnowledgeIndexStatus
 from app.models.master import User
-from app.models.operations import KnowledgeChunk, KnowledgeDocument, SystemSetting
+from app.models.operations import (
+    KnowledgeChunk,
+    KnowledgeDocument,
+    RagQueryAuditLog,
+    SystemSetting,
+)
 from app.schemas.knowledge import (
     KnowledgeCitation,
     KnowledgeDocumentResponse,
     KnowledgeQueryResponse,
 )
 from app.services.ocr_service import sanitize_filename
+from app.services.pii_masking import PiiMasker, is_pii_masking_enabled, mask_pii
 from app.services.pricing_service import get_setting_int, is_postgresql
 
 logger = logging.getLogger(__name__)
@@ -66,6 +73,7 @@ HEADER_SCAN_TOP_LINES = 4
 FOOTER_SCAN_BOTTOM_LINES = 3
 MAX_SECTION_HEADING_LENGTH = 160
 DEFAULT_RAG_SIMILARITY_THRESHOLD = 0.70
+CLOSEST_DOCUMENT_MIN_SIMILARITY = 0.50
 DEFAULT_RAG_TOP_K = 5
 DEFAULT_EMBEDDING_BATCH_SIZE = 32
 DEFAULT_EMBEDDING_TIMEOUT_SECONDS = 30.0
@@ -132,8 +140,10 @@ _PRODUCT_ENTRY_EXPLICIT_SEP_RE = re.compile(
 _CONTINUATION_TAIL_RE = re.compile(r"[,;(]$")
 
 VALID_KNOWLEDGE_CATEGORIES: frozenset[str] = frozenset(c.value for c in KnowledgeCategory)
+VALID_CONFIDENTIALITY_LEVELS: frozenset[str] = frozenset({"PUBLIC", "INTERNAL", "RESTRICTED"})
 
 EmbeddingTaskType = Literal["RETRIEVAL_DOCUMENT", "RETRIEVAL_QUERY"]
+RagAuditSource = Literal["KNOWLEDGE_API", "AGENT_TOOL"]
 
 
 # ---------------------------------------------------------------------------
@@ -1081,6 +1091,85 @@ async def read_knowledge_pdf_upload(
     )
 
 
+def validate_confidentiality_level(confidentiality_level: str) -> str:
+    """Validate knowledge document confidentiality level and block RESTRICTED indexing (S3)."""
+    normalized = (
+        confidentiality_level.strip().upper() if isinstance(confidentiality_level, str) else ""
+    )
+    if normalized not in VALID_CONFIDENTIALITY_LEVELS:
+        raise ValidationError(
+            f"Invalid confidentiality_level '{confidentiality_level}'.",
+            code="VALIDATION_ERROR",
+            status_code=422,
+            details={
+                "confidentiality_level": confidentiality_level,
+                "allowed_levels": sorted(VALID_CONFIDENTIALITY_LEVELS),
+            },
+        )
+    if normalized == "RESTRICTED":
+        raise ValidationError(
+            "RESTRICTED(기밀/대외비) 등급 문서는 외부 LLM 임베딩 보안 정책에 따라 "
+            "사내 지식 저장소에 색인할 수 없습니다. 기밀 정보를 제거하거나 승인된 "
+            "PUBLIC 또는 INTERNAL 등급 문서만 업로드해 주세요.",
+            code="RESTRICTED_DOCUMENT_BLOCKED",
+            status_code=422,
+            details={
+                "confidentiality_level": "RESTRICTED",
+                "allowed_for_indexing": ["PUBLIC", "INTERNAL"],
+                "guidance": (
+                    "원가표, 기밀 계약서, 민감 개인정보 등 RESTRICTED 등급 문서는 외부 임베딩 API "
+                    "전송이 차단됩니다. 사내 공유 가능한 PUBLIC 또는 INTERNAL 등급으로 분류된 "
+                    "문서만 지식 저장소에 등록해 주세요."
+                ),
+            },
+        )
+    return normalized
+
+
+def record_rag_query_audit_log(
+    db: Session,
+    *,
+    question: str,
+    source: RagAuditSource,
+    applied_threshold: float,
+    top_similarity: float | None,
+    has_sufficient_evidence: bool,
+    cited_documents: list[dict[str, Any]],
+    user_id: int | None = None,
+    category_filter: str | None = None,
+) -> RagQueryAuditLog:
+    """Persist an audit log row for a RAG query; ALWAYS masks PII before storage (S4)."""
+    pii_result = mask_pii(question)
+    threshold_dec = Decimal(str(round(float(applied_threshold), 2))).quantize(
+        Decimal("0.01"),
+        rounding=ROUND_HALF_UP,
+    )
+    sim_dec: Decimal | None = None
+    if top_similarity is not None:
+        clamped = max(-9.9999, min(9.9999, float(top_similarity)))
+        sim_dec = Decimal(str(round(clamped, 4))).quantize(
+            Decimal("0.0001"),
+            rounding=ROUND_HALF_UP,
+        )
+
+    audit_row = RagQueryAuditLog(
+        user_id=user_id,
+        source=source,
+        masked_question=pii_result.masked_text,
+        category_filter=category_filter,
+        applied_threshold=threshold_dec,
+        top_similarity=sim_dec,
+        has_sufficient_evidence=bool(has_sufficient_evidence),
+        citation_count=len(cited_documents),
+        cited_documents_json=cited_documents,
+        pii_redaction_count=pii_result.redaction_count,
+    )
+    db.add(audit_row)
+    db.commit()
+    db.refresh(audit_row)
+    return audit_row
+
+
 def serialize_knowledge_document(doc: KnowledgeDocument) -> KnowledgeDocumentResponse:
     """Serialize a KnowledgeDocument ORM row into the canonical API response schema."""
     return KnowledgeDocumentResponse(
@@ -1088,6 +1177,7 @@ def serialize_knowledge_document(doc: KnowledgeDocument) -> KnowledgeDocumentRes
         knowledge_doc_id=doc.id,
         title=doc.title,
         category=doc.category,  # type: ignore[arg-type]
+        confidentiality_level=doc.confidentiality_level,
         original_filename=doc.original_filename,
         file_sha256=doc.file_sha256,
         page_count=doc.page_count,
@@ -1107,6 +1197,7 @@ def index_knowledge_pdf_bytes(
     original_filename: str,
     title: str | None = None,
     category: str = KnowledgeCategory.OTHER.value,
+    confidentiality_level: str = "INTERNAL",
     uploaded_by: User | None = None,
     file_sha256: str | None = None,
     disk_safe_filename: str | None = None,
@@ -1115,11 +1206,14 @@ def index_knowledge_pdf_bytes(
 ) -> KnowledgeDocument:
     """Validate, chunk, embed (768d), store safely on disk, and index a knowledge PDF.
 
-    Pre-flight checks (category, API key/driver, SHA-256 duplicate, PDF chunk extraction)
-    run BEFORE writing files or creating DB rows. On any storage/DB error, any written
-    file is cleaned up and the DB transaction is rolled back.
+    Pre-flight checks (confidentiality_level, category, API key/driver, SHA-256 duplicate,
+    PDF chunk extraction) run BEFORE writing files or creating DB rows. On any storage/DB
+    error, any written file is cleaned up and the DB transaction is rolled back.
     """
     cfg = settings or get_settings()
+
+    # S3: Enforce confidentiality level BEFORE any disk write, DB check, or embedding call
+    normalized_confidentiality = validate_confidentiality_level(confidentiality_level)
 
     normalized_category = category.strip().upper() if isinstance(category, str) else ""
     if normalized_category not in VALID_KNOWLEDGE_CATEGORIES:
@@ -1172,9 +1266,16 @@ def index_knowledge_pdf_bytes(
     # Extract page-level chunks before embedding or disk writes
     page_count, extracted_chunks = extract_pdf_page_chunks(content)
 
+    # S2: Mask PII in chunk texts before sending to external embedding API
+    if is_pii_masking_enabled(db):
+        doc_masker = PiiMasker()
+        texts_to_embed = [doc_masker.mask_text(chunk.content) for chunk in extracted_chunks]
+    else:
+        texts_to_embed = [chunk.content for chunk in extracted_chunks]
+
     # Generate and validate 768d L2-normalized embeddings
     raw_vectors = active_driver.embed_texts(
-        [chunk.content for chunk in extracted_chunks],
+        texts_to_embed,
         task_type="RETRIEVAL_DOCUMENT",
         model_name=cfg.gemini_embedding_model,
         output_dimensionality=cfg.gemini_embedding_dim,
@@ -1229,6 +1330,7 @@ def index_knowledge_pdf_bytes(
         knowledge_doc = KnowledgeDocument(
             title=resolved_title,
             category=normalized_category,
+            confidentiality_level=normalized_confidentiality,
             original_filename=clean_orig_name,
             storage_path=str(target_path),
             file_sha256=digest,
@@ -1246,6 +1348,7 @@ def index_knowledge_pdf_bytes(
                 "document_title": resolved_title,
                 "document_name": clean_orig_name,
                 "category": normalized_category,
+                "confidentiality_level": normalized_confidentiality,
                 "page_number": chunk.page_number,
                 "chunk_index": chunk.chunk_index,
             }
@@ -1311,8 +1414,11 @@ def search_knowledge_chunks(
     effective_top_k = max(1, min(20, int(effective_top_k)))
 
     active_driver = _resolve_embedding_driver(embedding_driver, settings=cfg)
+    query_to_embed = (
+        mask_pii(cleaned_query).masked_text if is_pii_masking_enabled(db) else cleaned_query
+    )
     raw_query_vecs = active_driver.embed_texts(
-        [cleaned_query],
+        [query_to_embed],
         task_type="RETRIEVAL_QUERY",
         model_name=cfg.gemini_embedding_model,
         output_dimensionality=cfg.gemini_embedding_dim,
@@ -1364,11 +1470,16 @@ def search_knowledge_chunks(
     top_similarity: float | None = (
         round(float(scored_candidates[0][0]), 4) if scored_candidates else None
     )
+    has_relevant_closest = (
+        bool(scored_candidates)
+        and top_similarity is not None
+        and top_similarity >= CLOSEST_DOCUMENT_MIN_SIMILARITY
+    )
     closest_document_title: str | None = (
-        scored_candidates[0][2].title if scored_candidates else None
+        scored_candidates[0][2].title if has_relevant_closest else None
     )
     closest_document_name: str | None = (
-        scored_candidates[0][2].original_filename if scored_candidates else None
+        scored_candidates[0][2].original_filename if has_relevant_closest else None
     )
 
     citations: list[KnowledgeCitation] = []
@@ -1435,6 +1546,7 @@ def query_knowledge(
     question: str,
     top_k: int | None = None,
     category: str | None = None,
+    user_id: int | None = None,
     embedding_driver: EmbeddingDriver | None = None,
     rag_answer_driver: RagAnswerDriver | None = None,
     settings: Settings | None = None,
@@ -1459,6 +1571,7 @@ def query_knowledge(
         refusal_answer = INSUFFICIENT_EVIDENCE_ANSWER
         if (
             search_result.top_similarity is not None
+            and search_result.top_similarity >= CLOSEST_DOCUMENT_MIN_SIMILARITY
             and search_result.closest_document_title is not None
         ):
             closest_title = search_result.closest_document_title
@@ -1468,6 +1581,17 @@ def query_knowledge(
                 f"(참고: 등록 문서 중 가장 유사한 문서는 '{closest_title}'이나 "
                 f"기준 유사도에 미달합니다.)"
             )
+        record_rag_query_audit_log(
+            db,
+            question=cleaned_question,
+            source="KNOWLEDGE_API",
+            user_id=user_id,
+            category_filter=category,
+            applied_threshold=search_result.applied_threshold,
+            top_similarity=search_result.top_similarity,
+            has_sufficient_evidence=False,
+            cited_documents=[],
+        )
         return KnowledgeQueryResponse(
             question=cleaned_question,
             answer=refusal_answer,
@@ -1481,9 +1605,30 @@ def query_knowledge(
 
     active_answer_driver = _resolve_rag_answer_driver(rag_answer_driver, settings=cfg)
     model_name = load_rag_llm_model(db, settings=cfg)
+
+    # S2: Mask retrieved excerpts + user question before external LLM answer generation
+    qa_masker: PiiMasker | None = PiiMasker() if is_pii_masking_enabled(db) else None
+    if qa_masker is not None:
+        question_for_llm = qa_masker.mask_text(cleaned_question)
+        chunks_for_llm = [
+            (
+                citation.model_copy(
+                    update={
+                        "document_title": qa_masker.mask_text(citation.document_title),
+                        "document_name": qa_masker.mask_text(citation.document_name),
+                    }
+                ),
+                qa_masker.mask_text(full_content),
+            )
+            for citation, full_content in search_result.matched_chunks
+        ]
+    else:
+        question_for_llm = cleaned_question
+        chunks_for_llm = search_result.matched_chunks
+
     prompt = _build_grounded_rag_prompt(
-        question=cleaned_question,
-        matched_chunks=search_result.matched_chunks,
+        question=question_for_llm,
+        matched_chunks=chunks_for_llm,
     )
 
     try:
@@ -1502,6 +1647,31 @@ def query_knowledge(
             code="LLM_UPSTREAM_ERROR",
             details={"model": model_name},
         ) from exc
+
+    if qa_masker is not None and qa_masker.token_map:
+        answer_text = qa_masker.restore_text(answer_text)
+
+    cited_summary = [
+        {
+            "knowledge_doc_id": c.knowledge_doc_id,
+            "document_title": c.document_title,
+            "document_name": c.document_name,
+            "page_number": c.page_number,
+            "similarity_score": c.similarity_score,
+        }
+        for c in search_result.citations
+    ]
+    record_rag_query_audit_log(
+        db,
+        question=cleaned_question,
+        source="KNOWLEDGE_API",
+        user_id=user_id,
+        category_filter=category,
+        applied_threshold=search_result.applied_threshold,
+        top_similarity=search_result.top_similarity,
+        has_sufficient_evidence=True,
+        cited_documents=cited_summary,
+    )
 
     return KnowledgeQueryResponse(
         question=cleaned_question,

@@ -1,4 +1,4 @@
-"""System settings request and response schemas (12 canonical keys)."""
+"""System settings request and response schemas (13 canonical keys)."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ def _parse_decimal(value: Any) -> Decimal:
 
 
 class SystemSettingsResponse(BaseModel):
-    """Canonical 12 trade policy and AI operational settings."""
+    """Canonical 13 trade policy and AI operational settings."""
 
     default_markup_rate: str
     min_gross_margin_rate: str
@@ -50,10 +50,11 @@ class SystemSettingsResponse(BaseModel):
     new_customer_default_payment_terms: str
     supplier_comparison_policy: str
     gemini_model: str
+    llm_pii_masking_enabled: bool
 
 
 class SystemSettingsUpdateRequest(BaseModel):
-    """Partial update payload for the 12 canonical system settings (MANAGER-only)."""
+    """Partial update payload for the 13 canonical system settings (MANAGER-only)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -77,6 +78,14 @@ class SystemSettingsUpdateRequest(BaseModel):
         max_length=100,
     )
     gemini_model: str | None = Field(default=None, min_length=1, max_length=100)
+    llm_pii_masking_enabled: bool | None = None
+
+    @field_validator("llm_pii_masking_enabled", mode="before")
+    @classmethod
+    def require_strict_bool(cls, value: Any) -> Any:
+        if value is not None and not isinstance(value, bool):
+            raise ValueError("llm_pii_masking_enabled must be a boolean.")
+        return value
 
     @field_validator(
         "quotation_validity_days",

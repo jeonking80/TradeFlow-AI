@@ -40,6 +40,7 @@ INT_SETTING_KEYS: frozenset[str] = frozenset(
         "agent_max_steps",
     }
 )
+BOOL_SETTING_KEYS: frozenset[str] = frozenset({"llm_pii_masking_enabled"})
 CANONICAL_DEFAULTS: dict[str, tuple[Any, str]] = {
     key: (default_val, desc) for key, default_val, desc in CANONICAL_SYSTEM_SETTINGS
 }
@@ -60,6 +61,13 @@ def _build_settings_response(db: Session) -> SystemSettingsResponse:
             resolved[key] = format_decimal_2(raw_val)
         elif key in INT_SETTING_KEYS:
             resolved[key] = int(raw_val)
+        elif key in BOOL_SETTING_KEYS:
+            if isinstance(raw_val, bool):
+                resolved[key] = raw_val
+            elif isinstance(raw_val, str):
+                resolved[key] = raw_val.strip().lower() in ("true", "1", "yes", "on")
+            else:
+                resolved[key] = bool(raw_val)
         else:
             resolved[key] = str(raw_val)
 
@@ -71,7 +79,7 @@ def get_system_settings(
     _current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> SystemSettingsResponse:
-    """Return the canonical 12 trade policy and AI operational settings."""
+    """Return the canonical 13 trade policy and AI operational settings."""
     return _build_settings_response(db)
 
 

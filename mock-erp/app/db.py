@@ -51,3 +51,11 @@ def init_db(target_engine: Engine | None = None) -> None:
         with bind.begin() as conn:
             conn.execute(text("CREATE SEQUENCE IF NOT EXISTS seq_erp_po_no START 1"))
     Base.metadata.create_all(bind=bind)
+    if bind.dialect.name == "postgresql":
+        with bind.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_erp_purchase_orders_external_po_no "
+                    "ON erp_purchase_orders (external_po_no)"
+                )
+            )

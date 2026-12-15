@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reset TradeFlow AI & Mock ERP databases to a clean, reproducible demo state.
 
-Truncates all TradeFlow AI (24 tables) and Mock ERP (6 tables) tables with
+Truncates all TradeFlow AI (25 tables) and Mock ERP (6 tables) tables with
 `RESTART IDENTITY CASCADE`, resets all 6 custom document/PO sequences back to 1,
 and re-runs both the TradeFlow backend seed and the Mock ERP seed.
 
@@ -35,6 +35,7 @@ TRADEFLOW_TABLES: tuple[str, ...] = (
     "system_settings",
     "automation_jobs",
     "erp_sync_logs",
+    "rag_query_audit_logs",
     "knowledge_chunks",
     "knowledge_documents",
     "email_drafts",

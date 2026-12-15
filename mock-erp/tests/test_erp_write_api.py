@@ -200,6 +200,27 @@ def test_po_register_idempotent_replay_and_conflict(
     assert conflict.status_code == 409
     assert conflict.json()["code"] == "IDEMPOTENCY_KEY_CONFLICT"
 
+    # 3b. Same external_po_no with a DIFFERENT Idempotency-Key -> 409 DUPLICATE_EXTERNAL_PO_NO
+    different_key_headers = {**AUTH_HEADERS, "Idempotency-Key": str(uuid.uuid4())}
+    dup_ext = client.post(
+        "/erp/v1/purchase-orders",
+        headers=different_key_headers,
+        json=_sample_po_payload(),
+    )
+    assert dup_ext.status_code == 409
+    assert dup_ext.json()["code"] == "DUPLICATE_EXTERNAL_PO_NO"
+    assert seeded_db.execute(select(func.count(ErpPurchaseOrder.id))).scalar_one() == 1
+
+    # 3c. Replaying original Idempotency-Key STILL returns 200 idempotent_replay=True
+    replay_again = client.post(
+        "/erp/v1/purchase-orders",
+        headers=headers,
+        json=_sample_po_payload(),
+    )
+    assert replay_again.status_code == 200
+    assert replay_again.json()["idempotent_replay"] is True
+    assert replay_again.json()["erp_po_no"] == first_body["erp_po_no"]
+
     # 4. GET list & single detail endpoints
     list_res = client.get(
         "/erp/v1/purchase-orders",

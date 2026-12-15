@@ -60,6 +60,7 @@ def test_all_24_tradeflow_tables_registered_in_metadata() -> None:
         "email_drafts",
         "knowledge_documents",
         "knowledge_chunks",
+        "rag_query_audit_logs",
         "erp_sync_logs",
         "automation_jobs",
         "system_settings",

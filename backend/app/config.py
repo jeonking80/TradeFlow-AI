@@ -45,6 +45,7 @@ class Settings(BaseSettings):
         alias="GEMINI_EMBEDDING_MODEL",
     )
     gemini_embedding_dim: int = Field(default=768, alias="GEMINI_EMBEDDING_DIM")
+    llm_pii_masking_enabled: bool = Field(default=True, alias="LLM_PII_MASKING_ENABLED")
 
     # CORS
     cors_origins: str = Field(

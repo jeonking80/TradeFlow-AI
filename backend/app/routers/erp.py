@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.core.errors import AppError, ConflictError, ForbiddenError, NotFoundError
-from app.core.security import get_current_user
+from app.core.security import get_current_user, require_manager
 from app.db import get_db
 from app.models.enums import PurchaseOrderStatus
 from app.models.master import User
@@ -367,10 +367,10 @@ def get_erp_simulate_failure_status(
 @router.post("/simulate-failure", response_model=ErpFaultInjectionStatusResponse)
 def configure_erp_simulate_failure(
     payload: ErpFaultInjectionRequest,
-    _current_user: User = Depends(get_current_user),
+    _current_user: User = Depends(require_manager),
     erp_client: ErpClient = Depends(get_erp_client),
 ) -> ErpFaultInjectionStatusResponse:
-    """Arm or clear a simulated Mock ERP failure rule (ERP_SIMULATION_ENABLED=true only)."""
+    """Arm or clear a simulated Mock ERP failure rule (MANAGER only, simulation mode only)."""
     _ensure_simulation_enabled()
     result = erp_client.configure_fault_injection(
         target_endpoint=payload.target_endpoint,

@@ -205,6 +205,27 @@ def register_purchase_order(
             },
         )
 
+    # 4b. Reject duplicate external_po_no under a different idempotency_key.
+    external_po_no = payload.external_po_no.strip()
+    existing_ext = db.execute(
+        select(ErpPurchaseOrder).where(ErpPurchaseOrder.external_po_no == external_po_no)
+    ).scalar_one_or_none()
+    if existing_ext is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "code": "DUPLICATE_EXTERNAL_PO_NO",
+                "message": (
+                    f"External PO '{external_po_no}' is already registered under a different "
+                    "idempotency key."
+                ),
+                "details": {
+                    "external_po_no": external_po_no,
+                    "existing_erp_po_no": existing_ext.erp_po_no,
+                },
+            },
+        )
+
     # 5. Validate supplier and all products exist.
     supplier_code = payload.erp_supplier_code.strip()
     supplier = db.execute(
@@ -250,7 +271,7 @@ def register_purchase_order(
     ]
     po = ErpPurchaseOrder(
         erp_po_no=erp_po_no,
-        external_po_no=payload.external_po_no.strip(),
+        external_po_no=external_po_no,
         idempotency_key=idem_uuid,
         request_payload_hash=payload_hash,
         supplier_id=supplier.id,
@@ -286,6 +307,24 @@ def register_purchase_order(
                     "code": "IDEMPOTENCY_KEY_CONFLICT",
                     "message": "Idempotency-Key was already used with a different request payload.",
                     "details": {"idempotency_key": str(idem_uuid)},
+                },
+            ) from exc
+        raced_ext = db.execute(
+            select(ErpPurchaseOrder).where(ErpPurchaseOrder.external_po_no == external_po_no)
+        ).scalar_one_or_none()
+        if raced_ext is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "code": "DUPLICATE_EXTERNAL_PO_NO",
+                    "message": (
+                        f"External PO '{external_po_no}' is already registered under a different "
+                        "idempotency key."
+                    ),
+                    "details": {
+                        "external_po_no": external_po_no,
+                        "existing_erp_po_no": raced_ext.erp_po_no,
+                    },
                 },
             ) from exc
         raise

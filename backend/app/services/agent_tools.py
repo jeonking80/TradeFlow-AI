@@ -95,9 +95,12 @@ from app.services.pricing_service import (
     q2,
 )
 from app.services.rag_service import (
+    CLOSEST_DOCUMENT_MIN_SIMILARITY,
     INSUFFICIENT_EVIDENCE_ANSWER,
     EmbeddingDriver,
     count_indexed_knowledge_chunks,
+    load_rag_similarity_threshold,
+    record_rag_query_audit_log,
     search_knowledge_chunks,
 )
 
@@ -1584,6 +1587,27 @@ def _tool_search_knowledge(
             embedding_driver=ctx.embedding_driver,
         )
         results = [citation.model_dump() for citation in search_res.citations]
+        cited_summary = [
+            {
+                "knowledge_doc_id": c.knowledge_doc_id,
+                "document_title": c.document_title,
+                "document_name": c.document_name,
+                "page_number": c.page_number,
+                "similarity_score": c.similarity_score,
+            }
+            for c in search_res.citations
+        ]
+        record_rag_query_audit_log(
+            db,
+            question=query,
+            source="AGENT_TOOL",
+            user_id=ctx.current_user.id if ctx.current_user is not None else None,
+            category_filter=None,
+            applied_threshold=search_res.applied_threshold,
+            top_similarity=search_res.top_similarity,
+            has_sufficient_evidence=bool(results),
+            cited_documents=cited_summary,
+        )
         rag_output: dict[str, Any] = {
             "query": query,
             "has_sufficient_evidence": bool(results),
@@ -1595,7 +1619,11 @@ def _tool_search_knowledge(
         }
         if not results:
             rag_output["message"] = INSUFFICIENT_EVIDENCE_ANSWER
-            if search_res.closest_document_title is not None:
+            if (
+                search_res.top_similarity is not None
+                and search_res.top_similarity >= CLOSEST_DOCUMENT_MIN_SIMILARITY
+                and search_res.closest_document_title is not None
+            ):
                 rag_output["closest_document_title"] = search_res.closest_document_title
                 rag_output["closest_document_name"] = search_res.closest_document_name
         return ToolExecutionOutcome(output=rag_output)
@@ -1633,6 +1661,26 @@ def _tool_search_knowledge(
                 }
                 for score, chunk, kdoc in scored_chunks[: args.top_k]
             ]
+            record_rag_query_audit_log(
+                db,
+                question=query,
+                source="AGENT_TOOL",
+                user_id=ctx.current_user.id if ctx.current_user is not None else None,
+                category_filter=None,
+                applied_threshold=0.35,
+                top_similarity=float(matches[0]["similarity_score"]),
+                has_sufficient_evidence=True,
+                cited_documents=[
+                    {
+                        "knowledge_doc_id": m["knowledge_doc_id"],
+                        "document_title": m["title"],
+                        "document_name": m["document_name"],
+                        "page_number": m["page_number"],
+                        "similarity_score": m["similarity_score"],
+                    }
+                    for m in matches
+                ],
+            )
             return ToolExecutionOutcome(
                 output={
                     "query": query,
@@ -1763,6 +1811,28 @@ def _tool_search_knowledge(
 
     fallback_matches.sort(key=lambda m: -float(m.get("similarity_score", 0.0)))
     top_matches = fallback_matches[: args.top_k]
+    applied_threshold = load_rag_similarity_threshold(db)
+
+    record_rag_query_audit_log(
+        db,
+        question=query,
+        source="AGENT_TOOL",
+        user_id=ctx.current_user.id if ctx.current_user is not None else None,
+        category_filter=None,
+        applied_threshold=applied_threshold,
+        top_similarity=(
+            float(top_matches[0]["similarity_score"]) if top_matches else None
+        ),
+        has_sufficient_evidence=bool(top_matches),
+        cited_documents=[
+            {
+                "document_name": m.get("document_name"),
+                "page_number": m.get("page_number"),
+                "similarity_score": m.get("similarity_score"),
+            }
+            for m in top_matches
+        ],
+    )
 
     if not top_matches:
         return ToolExecutionOutcome(

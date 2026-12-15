@@ -64,6 +64,7 @@ class StatefulMockErpHarness:
         self.fault_rules: dict[str, dict[str, Any]] = {}
         self.recorded_idempotency_keys: list[str] = []
         self.offline_inventory_reserve: bool = False
+        self.reserve_503_once: bool = False
         self.offline_purchase_prices: bool = False
         self._po_seq: int = 0
 
@@ -279,6 +280,15 @@ class StatefulMockErpHarness:
         if method == "POST" and path == "/erp/v1/inventory/reserve":
             if self.offline_inventory_reserve:
                 raise httpx.ConnectError("Simulated Mock ERP connection refused")
+            if self.reserve_503_once:
+                self.reserve_503_once = False
+                return httpx.Response(
+                    503,
+                    json={
+                        "code": "ERP_SIMULATED_UNAVAILABLE",
+                        "message": "Simulated Mock ERP 503 on inventory reserve.",
+                    },
+                )
             body = json.loads(request.content.decode("utf-8"))
             items = body.get("items", [])
             for entry in items:
@@ -493,16 +503,33 @@ def test_fault_injection_then_retry_via_sync_log_and_idempotent_replay(
     step8_env: tuple[TestClient, StatefulMockErpHarness],
     db_session: Session,
     staff_token: str,
+    manager_token: str,
 ) -> None:
-    """Full resilience flow: 503 fault -> ERP_SYNC_FAILED -> retry (same UUID) -> replay."""
+    """Full resilience flow: MANAGER-only 503 fault -> ERP_SYNC_FAILED -> retry (same UUID)."""
     tc, harness = step8_env
     headers = {"Authorization": f"Bearer {staff_token}"}
+    mgr_headers = {"Authorization": f"Bearer {manager_token}"}
     case_id = _create_ordered_procurement_case(tc, db_session, headers)
 
-    # 1. Arm 1-time 503 fault via backend proxy
-    arm = tc.post(
+    # 0. RBAC check: STAFF cannot POST /api/v1/erp/simulate-failure (403), but GET is 200
+    staff_get_sim = tc.get("/api/v1/erp/simulate-failure", headers=headers)
+    assert staff_get_sim.status_code == 200
+    staff_post_sim = tc.post(
         "/api/v1/erp/simulate-failure",
         headers=headers,
+        json={
+            "target_endpoint": "POST /erp/v1/purchase-orders",
+            "fail_next_n": 1,
+            "status_code": 503,
+        },
+    )
+    assert staff_post_sim.status_code == 403
+    assert staff_post_sim.json()["code"] == "MANAGER_APPROVAL_REQUIRED"
+
+    # 1. MANAGER arms 1-time 503 fault via backend proxy -> 200 OK
+    arm = tc.post(
+        "/api/v1/erp/simulate-failure",
+        headers=mgr_headers,
         json={
             "target_endpoint": "POST /erp/v1/purchase-orders",
             "fail_next_n": 1,
@@ -514,7 +541,7 @@ def test_fault_injection_then_retry_via_sync_log_and_idempotent_replay(
     assert arm.json()["simulation_enabled"] is True
     assert arm.json()["rules"][0]["remaining_failures"] == 1
 
-    # Verify GET proxy shows armed rule
+    # Verify GET proxy shows armed rule (accessible by STAFF for /system dashboard)
     status_get = tc.get("/api/v1/erp/simulate-failure", headers=headers)
     assert status_get.status_code == 200
     assert len(status_get.json()["rules"]) == 1
@@ -611,22 +638,25 @@ def test_po_manual_sync_erp_recovers_failed_po_and_blocks_cancelled(
     step8_env: tuple[TestClient, StatefulMockErpHarness],
     db_session: Session,
     staff_token: str,
+    manager_token: str,
 ) -> None:
     """Verify POST /purchase-orders/{id}/sync-erp recovers ERP_SYNC_FAILED and blocks CANCELLED."""
     tc, harness = step8_env
     headers = {"Authorization": f"Bearer {staff_token}"}
+    mgr_headers = {"Authorization": f"Bearer {manager_token}"}
     case_id = _create_ordered_procurement_case(tc, db_session, headers)
 
-    # Arm 1-time 503 failure
-    tc.post(
+    # Arm 1-time 503 failure (MANAGER only)
+    arm_res = tc.post(
         "/api/v1/erp/simulate-failure",
-        headers=headers,
+        headers=mgr_headers,
         json={
             "target_endpoint": "POST /erp/v1/purchase-orders",
             "fail_next_n": 1,
             "status_code": 503,
         },
     )
+    assert arm_res.status_code == 200, arm_res.text
     po_body = tc.post("/api/v1/purchase-orders", headers=headers, json={"case_id": case_id}).json()
     assert po_body["status"] == "ERP_SYNC_FAILED"
     po_id = po_body["id"]
@@ -743,25 +773,58 @@ def test_confirm_case_order_reserves_inventory_and_enforces_409_insufficient(
 
     ord2 = tc.post(f"/api/v1/cases/{case2_id}/confirm-order", headers=headers)
     assert ord2.status_code == 409
-    assert ord2.json()["code"] == "INSUFFICIENT_INVENTORY"
+    ord2_body = ord2.json()
+    assert ord2_body["code"] == "INSUFFICIENT_INVENTORY"
+    assert "recovery_guidance" in ord2_body["details"]
+    assert "check-inventory" in ord2_body["details"]["recovery_guidance"]
 
     # Case 2 MUST remain APPROVED and log FAILED INVENTORY_CHECK
     case2 = db_session.execute(select(RfqCase).where(RfqCase.id == case2_id)).scalar_one()
     assert case2.status == CaseStatus.APPROVED
 
-    # 3. If Mock ERP is offline, confirm_order logs FAILED gracefully and still confirms order
+    # 3. Fail-closed on ConnectError: returns 503 ERP_UNAVAILABLE and keeps case APPROVED!
     harness.offline_inventory_reserve = True
     ord2_offline = tc.post(f"/api/v1/cases/{case2_id}/confirm-order", headers=headers)
-    assert ord2_offline.status_code == 200
-    assert ord2_offline.json()["status"] == "ORDERED"
+    assert ord2_offline.status_code == 503
+    assert ord2_offline.json()["code"] == "ERP_UNAVAILABLE"
+    assert ord2_offline.json()["details"]["case_id"] == case2_id
+    db_session.refresh(case2)
+    assert case2.status == CaseStatus.APPROVED
+
+    # 3b. Fail-closed on Mock ERP 503: returns 503 ERP_UNAVAILABLE and keeps case APPROVED!
+    harness.offline_inventory_reserve = False
+    harness.reserve_503_once = True
+    ord2_503 = tc.post(f"/api/v1/cases/{case2_id}/confirm-order", headers=headers)
+    assert ord2_503.status_code == 503
+    assert ord2_503.json()["code"] == "ERP_UNAVAILABLE"
+    db_session.refresh(case2)
+    assert case2.status == CaseStatus.APPROVED
+
+    failed_inv_logs = list(
+        db_session.execute(
+            select(ErpSyncLog).where(
+                ErpSyncLog.sync_type == "INVENTORY_CHECK",
+                ErpSyncLog.entity_type == "RFQ_CASE",
+                ErpSyncLog.entity_id == case2_id,
+                ErpSyncLog.status == "FAILED",
+            )
+        ).scalars()
+    )
+    assert len(failed_inv_logs) == 3  # 409 + ConnectError + 503
+
+    # 4. A 0-INVENTORY (all-PROCUREMENT) case still confirms APPROVED -> ORDERED even when offline
+    harness.offline_inventory_reserve = True
+    proc_case_id = _create_ordered_procurement_case(tc, db_session, headers)
+    proc_case = db_session.execute(select(RfqCase).where(RfqCase.id == proc_case_id)).scalar_one()
+    assert proc_case.status == CaseStatus.ORDERED
 
 
-def test_supplier_selection_records_purchase_prices_truthfully(
+def test_supplier_selection_does_not_record_price_history_until_po_erp_sync(
     step8_env: tuple[TestClient, StatefulMockErpHarness],
     db_session: Session,
     staff_token: str,
 ) -> None:
-    """select_supplier_quote returns purchase_price_recorded_to_erp=True online, False offline."""
+    """Supplier selection writes 0 ERP price history rows; only PO ERP_SYNCED records them."""
     tc, harness = step8_env
     headers = {"Authorization": f"Bearer {staff_token}"}
     customer = (
@@ -770,85 +833,90 @@ def test_supplier_selection_records_purchase_prices_truthfully(
         .one()
     )
 
-    def _make_waiting_case_with_quote() -> tuple[int, int]:
-        c = tc.post(
-            "/api/v1/cases",
-            headers=headers,
-            json={
-                "customer_id": customer.id,
-                "incoterms": "FOB Busan",
-                "port_of_discharge": "Singapore",
-                "items": [{"raw_part_number": "HP-200", "quantity": 10}],
-            },
-        )
-        assert c.status_code == 201
-        cid = c.json()["id"]
-        assert tc.post(f"/api/v1/cases/{cid}/check-inventory", headers=headers).status_code == 200
-        case_row = db_session.execute(select(RfqCase).where(RfqCase.id == cid)).scalar_one()
-        case_item = db_session.execute(
-            select(RfqCaseItem).where(RfqCaseItem.case_id == cid)
-        ).scalar_one()
-        case_row.status = CaseStatus.WAITING_SUPPLIER_QUOTES
-        db_session.add(case_row)
-        sq = SupplierQuote(
-            case_id=cid,
-            erp_supplier_id=1,
-            erp_supplier_code="SUP-001",
-            supplier_name="Demo Parts Supplier",
-            currency="USD",
-            total_amount=Decimal("2000.00"),
-            lead_time_days=21,
-            is_complete_quote=True,
-        )
-        db_session.add(sq)
-        db_session.flush()
-        db_session.add(
-            SupplierQuoteItem(
-                supplier_quote_id=sq.id,
-                case_item_id=case_item.id,
-                product_cache_id=case_item.product_cache_id,
-                quantity=10,
-                unit_price=Decimal("200.00"),
-                line_total=Decimal("2000.00"),
-                quoted_origin="Japan",
-            )
-        )
-        db_session.commit()
-        return cid, sq.id
-
-    # Online Mock ERP -> purchase_price_recorded_to_erp == True
-    c1_id, sq1_id = _make_waiting_case_with_quote()
-    sel1 = tc.post(
-        f"/api/v1/cases/{c1_id}/supplier-quotes/select",
+    c = tc.post(
+        "/api/v1/cases",
         headers=headers,
-        json={"selection_mode": "SINGLE", "supplier_quote_id": sq1_id},
+        json={
+            "customer_id": customer.id,
+            "incoterms": "FOB Busan",
+            "port_of_discharge": "Singapore",
+            "items": [{"raw_part_number": "HP-200", "quantity": 10}],
+        },
     )
-    assert sel1.status_code == 200, sel1.text
-    assert sel1.json()["purchase_price_recorded_to_erp"] is True
+    assert c.status_code == 201
+    cid = c.json()["id"]
+    assert tc.post(f"/api/v1/cases/{cid}/check-inventory", headers=headers).status_code == 200
+    case_row = db_session.execute(select(RfqCase).where(RfqCase.id == cid)).scalar_one()
+    case_item = db_session.execute(
+        select(RfqCaseItem).where(RfqCaseItem.case_id == cid)
+    ).scalar_one()
+    case_row.status = CaseStatus.WAITING_SUPPLIER_QUOTES
+    db_session.add(case_row)
+    sq = SupplierQuote(
+        case_id=cid,
+        erp_supplier_id=1,
+        erp_supplier_code="SUP-001",
+        supplier_name="Demo Parts Supplier",
+        currency="USD",
+        total_amount=Decimal("2000.00"),
+        lead_time_days=21,
+        is_complete_quote=True,
+    )
+    db_session.add(sq)
+    db_session.flush()
+    db_session.add(
+        SupplierQuoteItem(
+            supplier_quote_id=sq.id,
+            case_item_id=case_item.id,
+            product_cache_id=case_item.product_cache_id,
+            quantity=10,
+            unit_price=Decimal("200.00"),
+            line_total=Decimal("2000.00"),
+            quoted_origin="Japan",
+        )
+    )
+    db_session.commit()
+
+    # 1. Quote selection MUST NOT write to Mock ERP purchase price history
+    sel = tc.post(
+        f"/api/v1/cases/{cid}/supplier-quotes/select",
+        headers=headers,
+        json={"selection_mode": "SINGLE", "supplier_quote_id": sq.id},
+    )
+    assert sel.status_code == 200, sel.text
+    assert sel.json()["purchase_price_recorded_to_erp"] is False
+    assert len(harness.purchase_prices) == 0
+    assert harness.price_post_call_count == 0
+
+    # 2. Progress to PO creation -> ERP_SYNCED records exactly 1 price history row per PO line
+    quo_res = tc.post("/api/v1/quotations", headers=headers, json={"case_id": cid})
+    assert quo_res.status_code == 201, quo_res.text
+    quo_id = quo_res.json()["id"]
+    app_res = tc.post(f"/api/v1/quotations/{quo_id}/approve", headers=headers, json={})
+    assert app_res.status_code == 200
+    assert tc.post(f"/api/v1/cases/{cid}/confirm-order", headers=headers).status_code == 200
+
+    po_res = tc.post("/api/v1/purchase-orders", headers=headers, json={"case_id": cid})
+    assert po_res.status_code == 201, po_res.text
+    po_body = po_res.json()
+    assert po_body["status"] == "ERP_SYNCED"
+    assert po_body["purchase_price_recorded_to_erp"] is True
     assert len(harness.purchase_prices) == 1
+    assert harness.purchase_prices[0]["part_number"] == "HP-200"
     assert harness.purchase_prices[0]["unit_price"] == "200.00"
-
-    # Offline Mock ERP -> selection still succeeds, purchase_price_recorded_to_erp == False
-    harness.offline_purchase_prices = True
-    c2_id, sq2_id = _make_waiting_case_with_quote()
-    sel2 = tc.post(
-        f"/api/v1/cases/{c2_id}/supplier-quotes/select",
-        headers=headers,
-        json={"selection_mode": "SINGLE", "supplier_quote_id": sq2_id},
-    )
-    assert sel2.status_code == 200, sel2.text
-    assert sel2.json()["purchase_price_recorded_to_erp"] is False
 
 
 def test_retry_master_and_price_history_logs_and_simulation_disabled_403(
     step8_env: tuple[TestClient, StatefulMockErpHarness],
     db_session: Session,
     staff_token: str,
+    manager_token: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify retry dispatch for PRICE_HISTORY_UPDATE & PRODUCTS_SYNC, plus 403 when disabled."""
     tc, harness = step8_env
     headers = {"Authorization": f"Bearer {staff_token}"}
+    mgr_headers = {"Authorization": f"Bearer {manager_token}"}
 
     # Seed FAILED PRICE_HISTORY_UPDATE log and retry
     price_fail = ErpSyncLog(
@@ -907,7 +975,7 @@ def test_retry_master_and_price_history_logs_and_simulation_disabled_403(
 
         dis_post = tc.post(
             "/api/v1/erp/simulate-failure",
-            headers=headers,
+            headers=mgr_headers,
             json={"target_endpoint": "POST /erp/v1/purchase-orders", "fail_next_n": 1},
         )
         assert dis_post.status_code == 403

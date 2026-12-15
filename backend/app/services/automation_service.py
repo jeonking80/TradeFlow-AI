@@ -7,10 +7,12 @@ import json
 import logging
 import math
 import mimetypes
+import shutil
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from fastapi import UploadFile
 from sqlalchemy import func, select
@@ -212,6 +214,37 @@ def _resolve_inbox_dir(
 
     resolved.mkdir(parents=True, exist_ok=True)
     return resolved
+
+
+def _resolve_dropzone_dir(*, settings: Settings | None = None) -> Path:
+    """Resolve the dedicated web dropzone storage directory separate from watched inbox/."""
+    cfg = settings or get_settings()
+    storage_root = cfg.resolved_storage_dir.resolve()
+    dropzone_dir = (storage_root / "dropzone").resolve()
+    dropzone_dir.mkdir(parents=True, exist_ok=True)
+    return dropzone_dir
+
+
+def _move_scanned_file(
+    src_path: Path,
+    dest_dir: Path,
+    *,
+    settings: Settings | None = None,
+) -> Path:
+    """Safely move a scanned inbox file to processed/ or failed/ with collision suffixing."""
+    cfg = settings or get_settings()
+    safe_src = _ensure_inside_storage_root(src_path, settings=cfg)
+    safe_dest_dir = _ensure_inside_storage_root(dest_dir, settings=cfg)
+    safe_dest_dir.mkdir(parents=True, exist_ok=True)
+
+    candidate = (safe_dest_dir / safe_src.name).resolve()
+    while candidate.exists():
+        candidate = (
+            safe_dest_dir / f"{safe_src.stem}_{uuid4().hex[:8]}{safe_src.suffix}"
+        ).resolve()
+    _ensure_inside_storage_root(candidate, settings=cfg)
+    shutil.move(str(safe_src), str(candidate))
+    return candidate
 
 
 def _sanitize_error_message(exc: Exception) -> str:
@@ -791,13 +824,13 @@ def process_inbox_file(
         _assert_case_allows_document_mutation(linked_case, action="AUTOMATION_INBOX_DROP")
 
     rules = get_automation_rules(db)
-    inbox_dir = _resolve_inbox_dir(settings=cfg, rules=rules)
 
     # Determine watched_file_path cleanly inside resolved_storage_dir
     if source_path is not None:
         stored_path = _ensure_inside_storage_root(source_path, settings=cfg)
     else:
-        stored_path = (inbox_dir / f"{file_sha256[:16]}_{safe_name}").resolve()
+        dropzone_dir = _resolve_dropzone_dir(settings=cfg)
+        stored_path = (dropzone_dir / f"{file_sha256[:16]}_{safe_name}").resolve()
         _ensure_inside_storage_root(stored_path, settings=cfg)
 
     # SHA-256 Duplicate Guard (active jobs + unique documents table guard)
@@ -972,6 +1005,12 @@ def process_inbox_file(
         if supplier_quote_summary is not None:
             summary_payload["supplier_quote"] = supplier_quote_summary
 
+        # 5) Optional AI Agent Auto-Run (skip risky/low-confidence docs; non-fatal if agent errors)
+        should_run_agent = rules.auto_run_agent if auto_run_agent is None else auto_run_agent
+        if should_run_agent and (bool(doc.is_uncertain) or bool(doc.injection_warning)):
+            should_run_agent = False
+            summary_payload["agent_skipped_reason"] = "OCR_UNCERTAIN_OR_INJECTION_WARNING"
+
         job_row = db.execute(select(AutomationJob).where(AutomationJob.id == job_id)).scalar_one()
         job_row.document_id = doc.id
         job_row.case_id = target_case.id if target_case is not None else None
@@ -983,8 +1022,6 @@ def process_inbox_file(
         db.commit()
         db.refresh(job_row)
 
-        # 5) Optional AI Agent Auto-Run (non-fatal if agent errors)
-        should_run_agent = rules.auto_run_agent if auto_run_agent is None else auto_run_agent
         agent_run_id: int | None = None
         if (
             should_run_agent
@@ -1244,6 +1281,9 @@ def scan_local_inbox(
     skipped_duplicate_count = 0
     failed_count = 0
 
+    processed_dir = (inbox_dir / "processed").resolve()
+    failed_dir = (inbox_dir / "failed").resolve()
+
     for file_path in candidate_files:
         safe_name, _ext, resolved_mime = validate_automation_filename(file_path.name)
         try:
@@ -1253,12 +1293,13 @@ def scan_local_inbox(
                 settings=cfg,
             )
         except AppError as exc:
-            # Record failed job for empty or oversized file discovered in watched folder
+            # Record failed job for empty or oversized file and move out of inbox/ to failed/
             now_utc = datetime.now(UTC)
             err_msg = _sanitize_error_message(exc)
+            moved_failed_path = _move_scanned_file(file_path, failed_dir, settings=cfg)
             failed_job = AutomationJob(
                 job_type="WATCH_CUSTOMER_RFQ",
-                watched_file_path=str(file_path),
+                watched_file_path=str(moved_failed_path),
                 file_sha256=None,
                 status="FAILED",
                 attempt_count=1,
@@ -1303,6 +1344,30 @@ def scan_local_inbox(
             embedding_driver=embedding_driver,
             settings=cfg,
         )
+
+        # Move processed/failed file out of inbox/ so subsequent scans don't re-process it
+        if file_path.exists():
+            dest_dir = (
+                processed_dir
+                if result.status in ("SUCCEEDED", "SKIPPED_DUPLICATE")
+                else failed_dir
+            )
+            moved_path = _move_scanned_file(file_path, dest_dir, settings=cfg)
+            job_row = db.execute(
+                select(AutomationJob).where(AutomationJob.id == result.job_id)
+            ).scalar_one_or_none()
+            if job_row is not None:
+                job_row.watched_file_path = str(moved_path)
+                db.add(job_row)
+            if result.status == "SUCCEEDED" and result.document_id is not None:
+                doc_row = db.execute(
+                    select(Document).where(Document.id == result.document_id)
+                ).scalar_one_or_none()
+                if doc_row is not None:
+                    doc_row.storage_path = str(moved_path)
+                    db.add(doc_row)
+            db.commit()
+
         jobs.append(result)
         if result.status == "SUCCEEDED":
             succeeded_count += 1

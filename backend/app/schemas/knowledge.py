@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -16,7 +16,11 @@ KnowledgeCategoryLiteral = Literal[
     "OTHER",
 ]
 
+KnowledgeConfidentialityLiteral = Literal["PUBLIC", "INTERNAL", "RESTRICTED"]
+
 KnowledgeIndexStatusLiteral = Literal["PENDING", "INDEXED", "FAILED"]
+
+RagAuditSourceLiteral = Literal["KNOWLEDGE_API", "AGENT_TOOL"]
 
 
 class KnowledgeQueryRequest(BaseModel):
@@ -61,6 +65,7 @@ class KnowledgeDocumentResponse(BaseModel):
     knowledge_doc_id: int
     title: str
     category: KnowledgeCategoryLiteral
+    confidentiality_level: str = "INTERNAL"
     original_filename: str
     file_sha256: str
     page_count: int | None = None
@@ -113,4 +118,34 @@ class KnowledgeQueryResponse(BaseModel):
     top_similarity: float | None = None
     closest_document_title: str | None = None
     closest_document_name: str | None = None
+
+
+class RagQueryAuditLogItem(BaseModel):
+    """Single audited RAG query entry with PII-masked question and citation metadata."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    user_id: int | None = None
+    source: RagAuditSourceLiteral
+    masked_question: str
+    category_filter: str | None = None
+    applied_threshold: float
+    top_similarity: float | None = None
+    has_sufficient_evidence: bool
+    citation_count: int
+    cited_documents_json: list[dict[str, Any]]
+    pii_redaction_count: int
+    created_at: datetime
+
+
+class RagQueryAuditLogListResponse(BaseModel):
+    """Paginated list of RAG query audit logs (MANAGER only)."""
+
+    items: list[RagQueryAuditLogItem]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+
 

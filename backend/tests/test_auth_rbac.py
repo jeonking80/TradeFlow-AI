@@ -14,7 +14,7 @@ from app.seed import CANONICAL_SYSTEM_SETTINGS, seed_database
 
 def test_seed_is_idempotent(db_session: Session) -> None:
     assert db_session.query(User).count() == 2
-    assert db_session.query(SystemSetting).count() == 12
+    assert db_session.query(SystemSetting).count() == 13
     assert db_session.query(Customer).count() == 2
     assert db_session.query(ProductCache).count() == 5
     assert db_session.query(ProductTradeMeta).count() == 5

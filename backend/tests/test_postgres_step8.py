@@ -258,7 +258,7 @@ def test_postgres_step8_automation_partial_unique_index_and_analytics(
             assert d2["existing_document_id"] == d1["document_id"]
             assert d2["existing_case_id"] == d1["case_id"]
 
-            # Automation rules PATCH (MANAGER) + verify /api/v1/settings stays 12 keys
+            # Automation rules PATCH (MANAGER) + verify /api/v1/settings stays canonical 13 keys
             rules_resp = client.patch(
                 "/api/v1/automation/rules",
                 headers=_auth_header(manager_token),
@@ -269,7 +269,9 @@ def test_postgres_step8_automation_partial_unique_index_and_analytics(
 
             settings_resp = client.get("/api/v1/settings", headers=_auth_header(staff_token))
             assert settings_resp.status_code == 200
-            assert len(settings_resp.json()) == 12
+            settings_body = settings_resp.json()
+            assert len(settings_body) == 13
+            assert "automation_rules" not in settings_body
 
             # Seed an ORDERED case + APPROVED quotation + AgentRun for PG16 analytics verification
             with SessionTesting() as db:

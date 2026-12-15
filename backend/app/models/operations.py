@@ -2,17 +2,20 @@
 
 import uuid
 from datetime import datetime
+from decimal import Decimal
 
 from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     CHAR,
     JSON,
     BigInteger,
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
     Index,
     Integer,
+    Numeric,
     String,
     Text,
     UniqueConstraint,
@@ -49,6 +52,10 @@ class KnowledgeDocument(Base):
             "index_status IN ('PENDING', 'INDEXED', 'FAILED')",
             name="knowledge_documents_index_status_check",
         ),
+        CheckConstraint(
+            "confidentiality_level IN ('PUBLIC', 'INTERNAL', 'RESTRICTED')",
+            name="knowledge_documents_confidentiality_level_check",
+        ),
     )
 
     id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
@@ -59,6 +66,12 @@ class KnowledgeDocument(Base):
     )
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     category: Mapped[str] = mapped_column(String(50), nullable=False)
+    confidentiality_level: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="INTERNAL",
+        server_default=text("'INTERNAL'"),
+    )
     original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
     storage_path: Mapped[str] = mapped_column(String(500), nullable=False)
     file_sha256: Mapped[str] = mapped_column(CHAR(64), nullable=False, unique=True)
@@ -154,6 +167,64 @@ class KnowledgeChunk(Base):
     knowledge_document: Mapped["KnowledgeDocument"] = relationship(
         "KnowledgeDocument",
         back_populates="chunks",
+    )
+
+
+class RagQueryAuditLog(Base):
+    """Security audit log for every RAG knowledge query (Knowledge API and Agent tool)."""
+
+    __tablename__ = "rag_query_audit_logs"
+    __table_args__ = (
+        CheckConstraint(
+            "source IN ('KNOWLEDGE_API', 'AGENT_TOOL')",
+            name="rag_query_audit_logs_source_check",
+        ),
+        CheckConstraint(
+            "citation_count >= 0",
+            name="rag_query_audit_logs_citation_count_non_negative",
+        ),
+        CheckConstraint(
+            "pii_redaction_count >= 0",
+            name="rag_query_audit_logs_pii_redaction_count_non_negative",
+        ),
+        Index("idx_rag_query_audit_logs_created", desc("created_at")),
+        Index("idx_rag_query_audit_logs_user", "user_id"),
+    )
+
+    id: Mapped[int] = mapped_column(BIGINT_PK, primary_key=True, autoincrement=True)
+    user_id: Mapped[int | None] = mapped_column(
+        BigInteger,
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    source: Mapped[str] = mapped_column(String(20), nullable=False)
+    masked_question: Mapped[str] = mapped_column(Text, nullable=False)
+    category_filter: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    applied_threshold: Mapped[Decimal] = mapped_column(Numeric(4, 2), nullable=False)
+    top_similarity: Mapped[Decimal | None] = mapped_column(Numeric(5, 4), nullable=True)
+    has_sufficient_evidence: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    citation_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+    cited_documents_json: Mapped[list[dict[str, object]]] = mapped_column(
+        JSONB_COMPAT,
+        nullable=False,
+        default=list,
+        server_default=text("'[]'::jsonb"),
+    )
+    pii_redaction_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
     )
 
 

@@ -8,6 +8,7 @@ import time
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
+import httpx
 from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
@@ -17,6 +18,7 @@ from app.core.errors import (
     ConflictError,
     InvalidStateTransitionError,
     NotFoundError,
+    ServiceUnavailableError,
     ValidationError,
 )
 from app.core.security import get_current_user
@@ -1630,7 +1632,6 @@ def select_case_supplier_quote(
     payload: SupplierQuoteSelectRequest,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
-    erp_client: ErpClient = Depends(get_erp_client),
 ) -> SupplierQuoteSelectResponse:
     """Human-only confirmation of supplier selection (SINGLE or SPLIT)."""
     selections = (
@@ -1646,7 +1647,6 @@ def select_case_supplier_quote(
         item_selections=selections,
         selection_reason=payload.selection_reason,
         current_user=current_user,
-        erp_client=erp_client,
     )
     return SupplierQuoteSelectResponse.model_validate(result)
 
@@ -1734,19 +1734,30 @@ def confirm_case_order(
                     triggered_by=current_user.id,
                 )
             )
-        except (ErpUpstreamError, AppError) as exc:
+        except (ErpUpstreamError, AppError, httpx.HTTPError) as exc:
             duration_ms = (
                 exc.duration_ms
                 if isinstance(exc, ErpUpstreamError) and exc.duration_ms is not None
                 else int((time.perf_counter() - started) * 1000)
             )
-            http_status = exc.http_status if isinstance(exc, ErpUpstreamError) else None
-            upstream_code = exc.upstream_code if isinstance(exc, ErpUpstreamError) else exc.code
-            resp_payload = (
-                exc.upstream_body
-                if isinstance(exc, ErpUpstreamError) and isinstance(exc.upstream_body, dict)
-                else None
-            )
+            if isinstance(exc, ErpUpstreamError):
+                http_status: int | None = exc.http_status
+                upstream_code: str | None = exc.upstream_code
+                resp_payload = (
+                    exc.upstream_body if isinstance(exc.upstream_body, dict) else None
+                )
+                err_message = exc.message
+            elif isinstance(exc, AppError):
+                http_status = None
+                upstream_code = exc.code
+                resp_payload = None
+                err_message = exc.message
+            else:
+                http_status = 504 if isinstance(exc, httpx.TimeoutException) else 503
+                upstream_code = "ERP_UNAVAILABLE"
+                resp_payload = None
+                err_message = str(exc) or type(exc).__name__
+
             db.add(
                 ErpSyncLog(
                     sync_type="INVENTORY_CHECK",
@@ -1758,27 +1769,36 @@ def confirm_case_order(
                     http_status=http_status,
                     status="FAILED",
                     retry_count=0,
-                    error_message=exc.message,
+                    error_message=err_message,
                     duration_ms=duration_ms,
                     triggered_by=current_user.id,
                 )
             )
+            db.commit()
             if http_status == 409 and upstream_code == "INSUFFICIENT_INVENTORY":
-                db.commit()
-                conflict_details = (
+                raw_details = (
                     resp_payload.get("details", {}) if isinstance(resp_payload, dict) else {}
                 )
+                conflict_details = dict(raw_details) if isinstance(raw_details, dict) else {}
+                conflict_details["recovery_guidance"] = (
+                    "ERP 가용 재고가 부족합니다. 재고 재판정(check-inventory)을 다시 실행해 "
+                    "부족 품목을 외부 조달(PROCUREMENT)로 전환하거나 수량을 조정해 주세요."
+                )
                 raise ConflictError(
-                    exc.message,
+                    err_message,
                     code="INSUFFICIENT_INVENTORY",
                     details=conflict_details,
                 ) from exc
             logger.warning(
-                "ERP inventory reservation unavailable for case %s; "
-                "proceeding with order confirmation: %s",
+                "ERP inventory reservation failed for case %s; keeping APPROVED status: %s",
                 case.case_no,
-                exc.message,
+                err_message,
             )
+            raise ServiceUnavailableError(
+                "Mock ERP is unavailable; cannot confirm order without reserving inventory.",
+                code="ERP_UNAVAILABLE",
+                details={"case_id": case.id},
+            ) from exc
 
     now_utc = datetime.now(UTC)
     case.status = CaseStatus.ORDERED

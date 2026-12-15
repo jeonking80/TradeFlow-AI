@@ -198,7 +198,7 @@ class ErpPurchaseOrder(Base):
 
     id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
     erp_po_no: Mapped[str] = mapped_column(String(32), nullable=False, unique=True)
-    external_po_no: Mapped[str] = mapped_column(String(32), nullable=False)
+    external_po_no: Mapped[str] = mapped_column(String(32), nullable=False, unique=True)
     idempotency_key: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False, unique=True)
     request_payload_hash: Mapped[str] = mapped_column(CHAR(64), nullable=False)
     supplier_id: Mapped[int] = mapped_column(

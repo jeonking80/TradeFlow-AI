@@ -21,6 +21,7 @@ from app.models.operations import (
     ErpSyncLog,
     KnowledgeChunk,
     KnowledgeDocument,
+    RagQueryAuditLog,
     SystemSetting,
 )
 from app.models.procurement import SupplierQuote, SupplierQuoteItem, SupplierRfq
@@ -77,6 +78,7 @@ def db_session() -> Generator[Session, None, None]:
         ErpSyncLog,
         KnowledgeDocument,
         KnowledgeChunk,
+        RagQueryAuditLog,
         SystemSetting,
     ):
         model_cls.__table__.create(bind=engine)

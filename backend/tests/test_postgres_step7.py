@@ -248,7 +248,7 @@ def test_postgres_step7_pgvector_hnsw_rag_end_to_end(
             assert dup.status_code == 409
             assert dup.json()["code"] == "DUPLICATE_KNOWLEDGE_DOCUMENT"
 
-            # 3) Out-of-domain native pgvector query -> hallucination blocked, 0 LLM calls
+            # 3) Out-of-domain pgvector query -> blocked, no hint (<0.50), 0 LLM calls
             ood = client.post(
                 "/api/v1/knowledge/query",
                 headers=_auth_header(staff_token),
@@ -258,11 +258,10 @@ def test_postgres_step7_pgvector_hnsw_rag_end_to_end(
             ood_body = ood.json()
             assert ood_body["has_sufficient_evidence"] is False
             assert ood_body["citations"] == []
-            assert ood_body["answer"].startswith(INSUFFICIENT_EVIDENCE_ANSWER)
-            assert ood_body["top_similarity"] < 0.70
-            assert ood_body["closest_document_title"] is not None
-            assert ood_body["closest_document_name"] is not None
-            assert ood_body["closest_document_title"] in ood_body["answer"]
+            assert ood_body["answer"] == INSUFFICIENT_EVIDENCE_ANSWER
+            assert ood_body["top_similarity"] < 0.50
+            assert ood_body["closest_document_title"] is None
+            assert ood_body["closest_document_name"] is None
             assert len(ans_driver.calls) == 0
 
             # 4) In-domain native pgvector queries -> exact document + page citations

@@ -598,17 +598,18 @@ def test_settings_get_and_manager_only_patch_with_validation(
     staff_headers = {"Authorization": f"Bearer {staff_token}"}
     mgr_headers = {"Authorization": f"Bearer {manager_token}"}
 
-    # Any Auth can GET all 12 canonical settings
+    # Any Auth can GET all 13 canonical settings
     get_resp = client.get("/api/v1/settings", headers=staff_headers)
     assert get_resp.status_code == 200
     data = get_resp.json()
-    assert len(data) == 12
+    assert len(data) == 13
     assert data["default_markup_rate"] == "25.00"
     assert data["min_gross_margin_rate"] == "15.00"
     assert data["ocr_confidence_threshold"] == "70.00"
     assert data["rag_similarity_threshold"] == "0.70"
     assert data["rag_top_k"] == 5
     assert data["agent_max_steps"] == 12
+    assert data["llm_pii_masking_enabled"] is True
 
     # STAFF -> 403 on PATCH
     staff_patch = client.patch(
@@ -619,7 +620,7 @@ def test_settings_get_and_manager_only_patch_with_validation(
     assert staff_patch.status_code == 403
     assert staff_patch.json()["code"] == "MANAGER_APPROVAL_REQUIRED"
 
-    # MANAGER -> 422 on out-of-range values, bool on int fields, or unknown keys
+    # MANAGER -> 422 on out-of-range, bool-for-int, non-bool-for-bool, or unknown keys
     for invalid_payload in (
         {"default_markup_rate": "-1.00"},
         {"min_gross_margin_rate": "105.00"},
@@ -630,6 +631,8 @@ def test_settings_get_and_manager_only_patch_with_validation(
         {"agent_max_steps": 99},
         {"agent_max_steps": False},
         {"quotation_validity_days": True},
+        {"llm_pii_masking_enabled": "yes"},
+        {"llm_pii_masking_enabled": 1},
         {"unknown_key": 123},
     ):
         bad_resp = client.patch("/api/v1/settings", headers=mgr_headers, json=invalid_payload)
@@ -644,6 +647,7 @@ def test_settings_get_and_manager_only_patch_with_validation(
             "min_gross_margin_rate": 18,
             "rag_top_k": 8,
             "agent_max_steps": 15,
+            "llm_pii_masking_enabled": False,
         },
     )
     assert ok_patch.status_code == 200
@@ -653,6 +657,7 @@ def test_settings_get_and_manager_only_patch_with_validation(
     assert updated["rag_top_k"] == 8
     assert updated["agent_max_steps"] == 15
     assert updated["quotation_validity_days"] == 30
+    assert updated["llm_pii_masking_enabled"] is False
 
     # Verify persistence via GET
     verify_resp = client.get("/api/v1/settings", headers=staff_headers)
@@ -661,3 +666,4 @@ def test_settings_get_and_manager_only_patch_with_validation(
     assert verify_resp.json()["min_gross_margin_rate"] == "18.00"
     assert verify_resp.json()["rag_top_k"] == 8
     assert verify_resp.json()["agent_max_steps"] == 15
+    assert verify_resp.json()["llm_pii_masking_enabled"] is False
