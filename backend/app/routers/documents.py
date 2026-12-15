@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import logging
 import math
 from datetime import UTC, datetime
@@ -76,6 +77,28 @@ _BLOCKED_REVIEW_CASE_STATUSES: frozenset[CaseStatus] = frozenset(
 def _is_postgresql(db: Session) -> bool:
     bind = db.get_bind()
     return bind is not None and bind.dialect.name == "postgresql"
+
+
+def _safe_unlink(path: Path) -> None:
+    """Best-effort temp file cleanup that never masks the primary HTTP error (WinError 32)."""
+    try:
+        path.unlink(missing_ok=True)
+    except PermissionError:
+        gc.collect()
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning(
+                "Could not remove temporary upload file '%s' (%s); preserving primary error.",
+                path.name,
+                exc,
+            )
+    except OSError as exc:
+        logger.warning(
+            "Could not remove temporary upload file '%s' (%s); preserving primary error.",
+            path.name,
+            exc,
+        )
 
 
 def _assert_case_allows_document_mutation(
@@ -629,7 +652,7 @@ async def upload_document(
         return _to_upload_response(doc, case_no, unmatched_part_numbers=unmatched)
     except IntegrityError as exc:
         db.rollback()
-        saved.storage_path.unlink(missing_ok=True)
+        _safe_unlink(saved.storage_path)
         existing_after_race = db.execute(
             select(Document).where(Document.file_sha256 == sha256_hex)
         ).scalar_one_or_none()
@@ -646,7 +669,7 @@ async def upload_document(
         raise
     except Exception:
         db.rollback()
-        saved.storage_path.unlink(missing_ok=True)
+        _safe_unlink(saved.storage_path)
         raise
 
 

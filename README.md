@@ -8,19 +8,19 @@
 
 ### 핵심 설계 3줄 요약
 
-1. **AI 추론과 결정론적 계산 분리**: 문서 구조화 추출·사내 규정 RAG·Agent 판단은 `gemini-3.5-flash-lite` / `gemini-embedding-2`가 수행하고, 마크업·매출총이익률·공급업체 비교 금액은 Python `Decimal(ROUND_HALF_UP)` 서버 모듈만 계산해 LLM 수치 환각을 원천 차단합니다.
-2. **승인 기반 AI 경계 통제 (12종 허용 vs 11종 차단)**: AI Agent는 조회·초안 도구 12종만 호출할 수 있으며, 신규 거래처 승인·저마진 예외 승인·공급업체 최종 선정·수주 확정·ERP 발주 등록·이메일 발송 등 11종 핵심 결정은 `RBAC` 및 상태 머신(`is_agent` 가드)으로 권한이 검증된 사람 화면에서만 실행됩니다.
-3. **운영 수준 보안 및 멱등 ERP 연동**: 외부 LLM 호출 전 4종 가역 PII 마스킹(`[EMAIL_N]`·`[PHONE_N]`·`[ACCOUNT_N]`·`[RRN_N]`), `RESTRICTED` 기밀 문서 색인 차단, RAG 질의 감사 로그, `APP_ENV=production` Fail-Fast 시크릿 가드, UUID `Idempotency-Key` 기반 모의 ERP 장애 복구 재시도를 구현했습니다.
+1. **AI 추론과 결정론적 계산 분리**: 문서 구조화 추출·사내 규정 RAG·Agent 판단은 `gemini-3.5-flash-lite` / `gemini-embedding-2`가 수행하고, 마크업·매출총이익률·공급업체 비교 금액은 Python `Decimal(ROUND_HALF_UP)` 서버 모듈만 계산해 LLM이 금액·마진 산출에 개입하지 못하도록 분리했습니다.
+2. **승인 기반 AI 경계 통제 (12종 허용 vs 11종 차단 + 컨텍스트 가드)**: AI Agent는 조회·초안 도구 12종만 호출할 수 있으며, `case_id`가 연결되지 않은 실행은 범용 읽기 조회 도구 3종(지식 검색·고객사 조회·품목 검색 — `search_knowledge`, `search_customer`, `search_product`)만 허용하고 `check_inventory` 등 거래 건 전용/변경 도구 9종은 `BLOCKED`(`CASE_CONTEXT_REQUIRED`)로 차단합니다. 신규 거래처 승인·저마진 예외 승인·공급업체 최종 선정·수주 확정·ERP 발주 등록·이메일 발송 등 11종 핵심 결정은 `RBAC` 및 상태 머신(`is_agent` 가드)으로 권한이 검증된 사람 화면에서만 실행됩니다.
+3. **운영 수준 보안 및 멱등 ERP 연동**: 외부 LLM 호출 전 **4종 정형 패턴(이메일·전화·계좌/IBAN·주민번호) 가역 치환 적용** (개인 이름·회사명·주소는 제외, `APP_ENV=production`에서는 비활성화 불가 강제), `RESTRICTED` 기밀 문서 색인 차단, RAG 질의 감사 로그, `APP_ENV=production` Fail-Fast 시크릿 가드, UUID `Idempotency-Key` 기반 모의 ERP 발주 장애 복구 재시도 및 거래별 결정론적 UUID 재고 예약/해제(`erp_inventory_reservations`, 수주 확정 시 재고 예약 오류 Fail-Closed)를 구현했습니다.
 
 ### 검증 현황 한눈에 보기
 
 | 검증 영역 | 검증 결과 (실측 기준) | 증빙 / 스크립트 |
 |---|---|---|
-| **자동화 테스트** | Backend **180 passed** · Mock ERP **28 passed** (총 **208건** 자동 테스트, `0 failed`, `0 skipped`) | `backend/tests/`, `mock-erp/tests/` |
-| **실제 Gemini 9단계 E2E & PII** | 원문 PII 유출 **0/6건** (`[EMAIL_1]`·`[PHONE_1~3]`·`[RRN_1]`·`[ACCOUNT_1]` 무손실 복원), 멀티턴 `thought_signature` 오류 0건, 실임베딩 RAG `0.8032` vs OOD `0.5606` (LLM 호출 `0`회) | [`docs/05_step9_qa_report.md`](docs/05_step9_qa_report.md) 6장 |
-| **RAG Held-Out 정량 평가** | 한국어 도메인 내 **30/30** · 영문 도메인 내 **3/3** PASS, 도메인 외 환각 **15/15** REJECT (`rag_similarity_threshold = 0.70`, `gemini-embedding-2` 768d) | [`scripts/tune_rag_threshold.py`](scripts/tune_rag_threshold.py) |
-| **보안 · 운영 하드닝** | Git 전체 이력 시크릿 스캔 **0건**, S1–S5 보안 정책, `APP_ENV=production` Fail-Fast 가드, 프로덕션 번들 데모 자격증명 0건, `create_admin.py` CLI | [`scripts/scan_git_secrets.py`](scripts/scan_git_secrets.py), [`scripts/create_admin.py`](scripts/create_admin.py) |
-| **원클릭 실행 · 아키텍처** | 4-컨테이너 Docker Compose(`frontend`, `backend`, `mock-erp`, `db`), PostgreSQL 16 + `pgvector` (25+6 테이블), REST API 100개(Backend 84 + Mock ERP 16) | [`docker-compose.yml`](docker-compose.yml), [`docker-compose.prod.yml`](docker-compose.prod.yml) |
+| **자동화 테스트** | Backend **186 passed** · Mock ERP **29 passed** (총 **215건** 자동 테스트, `0 failed`, `0 skipped`) | `backend/tests/`, `mock-erp/tests/` |
+| **실제 Gemini 9단계 E2E & PII** | 4종 정형 PII 원문 유출 **0/6건** (`[EMAIL_1]`·`[PHONE_1~3]`·`[RRN_1]`·`[ACCOUNT_1]` 무손실 복원), 멀티턴 `thought_signature` 오류 0건, 실임베딩 RAG `0.8032` vs OOD `0.5606` (질의 임베딩 1회 수행 후 임계값 `0.70` 미만으로 생성 LLM 호출 `0`회) | [`docs/05_step9_qa_report.md`](docs/05_step9_qa_report.md) 6장 |
+| **RAG 정량 평가 (Dev / Held-Out 분리)** | **Dev 세트**: 도메인 내 **8/8** PASS · 도메인 외 **5/5** REJECT (`T = 0.70` 산출) / **Held-Out 세트**: 한국어 패러프레이즈 **22/22** · 영문 **3/3** PASS · 도메인 외 **10/10** REJECT *(합계 30+3 도메인 내 / 15 도메인 외; 임계값 통과율과 Top-1 근거 문서 적중·인용 정확도 구분 측정, `gemini-embedding-2` 768d)* | [`scripts/tune_rag_threshold.py`](scripts/tune_rag_threshold.py) |
+| **보안 · 운영 하드닝** | `scripts/scan_git_secrets.py` 정의 **6종 자격증명 규칙** 탐지 **0건**(`GOOGLE_API_KEY`, `GITHUB_CLASSIC_PAT`, `GITHUB_FINE_GRAINED_PAT`, `ANTHROPIC_API_KEY`, `SUPERMEMORY_API_KEY`, `PRIVATE_KEY_BLOCK`; 로컬 개발 기본값은 실 시크릿과 분리하며 `APP_ENV=production` 기동 시 차단), S1–S5 보안 정책, `APP_ENV=production` Fail-Fast 및 PII 마스킹 비활성화 `422` 차단, 프로덕션 번들 데모 자격증명 0건, `create_admin.py` CLI | [`scripts/scan_git_secrets.py`](scripts/scan_git_secrets.py), [`scripts/create_admin.py`](scripts/create_admin.py) |
+| **원클릭 실행 · 아키텍처** | 4-컨테이너 Docker Compose(`frontend`, `backend`, `mock-erp`, `db`), PostgreSQL 16 + `pgvector` (**`tradeflow` 25 + `mock_erp` 7 = 총 32 테이블**, `erp_inventory_reservations` 포함), REST API 100개(Backend 84 + Mock ERP 16) | [`docker-compose.yml`](docker-compose.yml), [`docker-compose.prod.yml`](docker-compose.prod.yml) |
 
 > [!NOTE]
 > **가상 데이터 및 모의 ERP 고지**: 본 프로젝트에 포함된 모든 고객사·품목·공급업체·사내 규정 PDF 문서는 포트폴리오 및 시연용으로 제작된 **100% 가상 데이터**입니다. 또한 ERP 연동 기능은 독립 컨테이너로 분리된 **모의 ERP(`mock-erp`) 서비스**를 대상으로 멱등성·장애 복구 설계를 검증한 것이며, 실제 상용 ERP 구축 경험과 명확히 구분됩니다.
@@ -40,7 +40,7 @@
 ### 3. AI 업무처리 콘솔 — 실제 Gemini 도구 호출 타임라인 · 일시중지/재개
 ![AI 업무처리 콘솔](docs/images/03_agent_console.png)
 
-### 4. AI 지식 검색 — 5종 사내 규정 벡터 색인 · 출처 인용 · 환각 차단
+### 4. AI 지식 검색 — 5종 사내 규정 벡터 색인 · 출처 인용 · 근거 미충족 시 생성 생략
 ![AI 지식 검색](docs/images/04_knowledge_rag.png)
 
 ### 5. 시스템 · ERP 연동 — 모의 ERP 상태 · 중복 방지 키 감사 로그 · 재시도
@@ -56,8 +56,11 @@ TradeFlow AI는 **AI 추론 계층**, **결정론적 Python 비즈니스 로직(
 |---|---|---|---|
 | `frontend` | Next.js (App Router), TypeScript, Tailwind CSS | `3000` | 7-메뉴 운영 UI, 5-탭 거래 건 워크스페이스, Agent 콘솔 |
 | `backend` | Python 3.12, FastAPI, SQLAlchemy 2.0, Alembic | `8000` | REST API (`/api/v1/*`), 상태 머신, 결정론적 가격/비교 로직, AI Agent, OCR, RAG |
-| `mock-erp` | Python 3.12, FastAPI, SQLAlchemy 2.0 | `8001` | 독립 Mock ERP (`/erp/v1/*`, API Key, UUID `Idempotency-Key`, 장애 시뮬레이션) |
-| `db` | PostgreSQL 16 (`pgvector/pgvector:pg16`) | `5432` | 물리적 이중 DB (`tradeflow` 25 테이블 + `pgvector`/`pg_trgm`, `mock_erp` 6 테이블) |
+| `mock-erp` | Python 3.12, FastAPI, SQLAlchemy 2.0 | `8001` | 독립 Mock ERP (`/erp/v1/*`, API Key, 발주·재고 예약/해제 UUID `Idempotency-Key`, 장애 시뮬레이션) |
+| `db` | PostgreSQL 16 (`pgvector/pgvector:pg16`) | `5432` | 물리적 이중 DB (`tradeflow` 25 테이블 + `pgvector`/`pg_trgm`, `mock_erp` 7 테이블 — `erp_inventory_reservations` 포함, 총 32 테이블) |
+
+- **Agent 컨텍스트 격리 (`CASE_CONTEXT_REQUIRED`)**: `case_id`가 연결되지 않은 Agent 실행에서는 범용 읽기 조회 도구 3종(지식 검색·고객사 조회·품목 검색 — `search_knowledge`, `search_customer`, `search_product`)만 허용하며, `check_inventory` 등 거래 건 전용/변경 도구 9종은 `BLOCKED`(`CASE_CONTEXT_REQUIRED`)로 차단합니다.
+- **수주 확정 Fail-Closed & 재고 예약/해제 멱등성**: 수주 확정 시 모의 ERP 재고 예약 오류가 발생하면 웹 서버가 수주를 확정하지 않으며(Fail-Closed), 재고 예약·해제에도 거래별 결정론적 UUID `Idempotency-Key`(`erp_inventory_reservations` 테이블)를 적용해 재시도 중복 예약 및 타 거래 예약 오차감을 방지합니다. *(단, 실 운영 분산 환경에서 네트워크 응답 유실로 발생할 수 있는 사후 대사(reconciliation) 배치는 향후 엔터프라이즈 확장 과제로 구분합니다.)*
 
 ---
 
@@ -128,7 +131,7 @@ backend/.venv/bin/python scripts/reset_demo.py
 
 2. **RAG 유사도 임계값 튜닝 및 Held-Out 평가 (`scripts/tune_rag_threshold.py`)**
 
-   격리된 `tradeflow_test` PostgreSQL DB에 5종 PDF를 실 `gemini-embedding-2`(768d)로 색인한 뒤, **Dev 세트**(도메인 내 8문항 + 도메인 외 5문항)로 후보 임계값 `T`를 산출하고 **Held-Out 평가 세트**(도메인 내 패러프레이즈 22문항 + 도메인 외 10문항)에서 Top-1 재현율·차단율·양측 마진(`>= 0.05`, `separation_gap >= 0.10`)을 검증합니다:
+   격리된 `tradeflow_test` PostgreSQL DB에 5종 PDF를 실 `gemini-embedding-2`(768d)로 색인한 뒤, **Dev 세트**(도메인 내 8문항 + 도메인 외 5문항)로 후보 임계값 `T = 0.70`을 산출하고 **Held-Out 평가 세트**(도메인 내 패러프레이즈 22문항 + 영문 3문항 + 도메인 외 10문항)에서 임계값 통과율·Top-1 근거 문서 적중률·도메인 외 거부율·양측 마진(`>= 0.05`, `separation_gap >= 0.10`)을 구분해 검증합니다. 런타임에서는 질의 임베딩 1회 수행 후 최고 유사도가 `0.70` 미만이면 근거 미충족으로 답변 생성을 생략(생성 LLM 호출 0회)합니다:
 
    ```bash
    GEMINI_API_KEY=... backend/.venv/bin/python scripts/tune_rag_threshold.py
@@ -150,16 +153,16 @@ TradeFlow AI는 외부 LLM/임베딩 API 연동 환경에서 기업 민감정보
 - **유료 티어 키 필수**: 운영 환경에서는 Google AI Studio 무료 티어 키 사용을 금지하며, **유료(Paid-Tier) Gemini API 키** 사용을 원칙으로 합니다. Google AI Studio 유료 티어에서 처리되는 프롬프트·임베딩 데이터는 Google 모델 학습에 사용되지 않으나, Google 정책상 악용 탐지(abuse monitoring) 목적의 로그가 일정 기간 보관될 수 있습니다.
 - **Vertex AI 엔터프라이즈 전환 권장**: 엄격한 무보관(Zero Data Retention), VPC Service Controls(VPC-SC), 데이터 주권 및 리전 상주(Data Residency) 요건이 필요한 프로덕션 환경에서는 Google Cloud **Vertex AI Gemini 엔드포인트**로 전환하여 서비스 계정(IAM) 기반 인증 및 기업용 감사 로그 연동을 적용하는 것을 권장합니다.
 
-### S2. 외부 LLM/임베딩 전송 전 결정론적 가역 PII 마스킹 (`llm_pii_masking_enabled`)
-- **사전 마스킹 & 가역 복원 (`backend/app/services/pii_masking.py`)**: 외부 Gemini 호출 3개 지점(① 문서 구조화 추출 `extraction_service`, ② AI Agent 대화·도구 결과 `agent_service`, ③ RAG 문서 임베딩·질의 임베딩·근거 답변 생성 `rag_service`) 모두 전송 직전에 아래 4종 PII를 결정론적 플레이스홀더로 치환합니다:
+### S2. 외부 LLM/임베딩 전송 전 4종 정형 패턴 가역 PII 마스킹 (`llm_pii_masking_enabled`)
+- **4종 정형 패턴 가역 치환 (`backend/app/services/pii_masking.py`)**: 외부 Gemini 호출 3개 지점(① 문서 구조화 추출 `extraction_service`, ② AI Agent 대화·도구 결과 `agent_service`, ③ RAG 문서 임베딩·질의 임베딩·근거 답변 생성 `rag_service`) 모두 전송 직전에 아래 4종 정형 패턴을 결정론적 플레이스홀더로 가역 치환합니다:
   - **이메일** (`[EMAIL_N]`)
   - **계좌번호 / IBAN** (`[ACCOUNT_N]`)
   - **전화 / 팩스번호** (`[PHONE_N]`, 국내·국제 번호 및 구분자 유무 포함)
   - **주민등록번호** (`[RRN_N]`)
-- **마스킹 범위 경계**: *참고: 개인 이름·회사명·주소는 본 정규식 기반 마스킹 대상에 포함되지 않습니다.*
+- **마스킹 적용 범위 명시**: 4종 정형 패턴(이메일·전화·계좌/IBAN·주민번호) 가역 치환만 적용되며, **개인 이름·회사명·주소는 제외**됩니다.
 - **무역 코드 오탐 방지**: HS 코드(`8413.60`), 부품번호(`HP-200`, `MP-900`), 날짜(`2026-12-14`), 문서번호(`RFQ-2026-001`), 금액(`3,800.00`) 등은 마스킹 대상에서 제외하여 업무 정확도를 보존합니다.
-- **응답·도구 인자 자동 복원**: 외부 LLM은 마스킹된 토큰만 수신하며, 파싱된 추출 결과(`contact_email`), Agent 도구 실행 인자 및 요약 메시지, RAG 생성 답변은 내부 DB 저장·응답 직전에 원문으로 복원됩니다.
-- **중앙 제어 설정**: `system_settings.llm_pii_masking_enabled` (기본값 `true`, 환경변수 `LLM_PII_MASKING_ENABLED`)를 통해 `MANAGER` 권한으로 런타임 제어가 가능합니다.
+- **응답·도구 인자 자동 복원**: 외부 LLM은 치환된 토큰을 수신하며, 파싱된 추출 결과(`contact_email`), Agent 도구 실행 인자 및 요약 메시지, RAG 생성 답변은 내부 DB 저장·응답 직전에 원문으로 복원됩니다.
+- **중앙 제어 및 운영 강제 (Fail-Closed)**: 개발 환경에서는 `system_settings.llm_pii_masking_enabled` (기본값 `true`, 환경변수 `LLM_PII_MASKING_ENABLED`)를 `MANAGER` 권한으로 제어할 수 있으나, **운영 환경(`APP_ENV=production`)에서는 `PATCH /api/v1/settings`로 `llm_pii_masking_enabled=false` 저장을 `422`로 거부하고 런타임에서도 마스킹을 강제(Fail-Closed)**합니다.
 
 ### S3. 사내 지식문서 기밀 등급 분류 및 `RESTRICTED` 색인 차단
 - **3단계 기밀 등급 (`knowledge_documents.confidentiality_level`)**: 모든 RAG 지식문서는 `PUBLIC`, `INTERNAL`(기본값), `RESTRICTED` 중 하나의 기밀 등급을 부여받습니다.
@@ -177,11 +180,10 @@ TradeFlow AI는 외부 LLM/임베딩 API 연동 환경에서 기업 민감정보
    - 신규 키 정상 동작 확인 직후 기존 키를 즉시 폐기(Revoke)합니다.
 2. **Git 커밋 및 이력 비밀정보 검증 체크리스트**:
    - `.env` 파일이 `.gitignore`에 포함되어 추적 대상에서 제외되어 있는지 확인합니다(`git status --ignored`).
-   - 배포·PR 전 커밋 이력에 API 키·토큰·비밀번호가 혼입되지 않았는지 점검합니다:
+   - 배포·PR 전 `scripts/scan_git_secrets.py`로 추적 파일 및 전체 Git 커밋 이력을 스캔합니다. 본 스캐너는 정의된 **6종 자격증명 규칙**(`GOOGLE_API_KEY`, `GITHUB_CLASSIC_PAT`, `GITHUB_FINE_GRAINED_PAT`, `ANTHROPIC_API_KEY`, `SUPERMEMORY_API_KEY`, `PRIVATE_KEY_BLOCK`) 기준 탐지 **0건**을 검증하며, 로컬 개발용 의도적 기본값은 실제 시크릿과 분리되어 `APP_ENV=production` 기동 시 Fail-Fast 가드로 차단됩니다:
      ```bash
-     # 추적 파일 및 최근 이력 내 Gemini 키 패턴(AIza...) 점검
-     git grep -n "AIzaSy" || true
-     git log -S "AIzaSy" --oneline
+     # 정의된 6종 자격증명 규칙 기반 추적 파일 및 전체 Git 이력 점검
+     backend/.venv/bin/python scripts/scan_git_secrets.py
      ```
    - 코드, 테스트, 로그, 스크린샷 어디에도 실제 API 키 값을 하드코딩하거나 출력(echo/print/log)하지 않습니다.
 
@@ -197,6 +199,7 @@ TradeFlow AI는 외부 LLM/임베딩 API 연동 환경에서 기업 민감정보
   - 개발 기본 DB 비밀번호(`tradeflow_dev_pw` 등)
   - `ERP_SIMULATION_ENABLED=true` (운영 환경 장애 주입 훅 활성화 금지)
   - 와일드카드 CORS 설정(`CORS_ORIGINS=*`)
+- **PII 마스킹 운영 강제 (`Fail-Closed`)**: `APP_ENV=production`에서는 `PATCH /api/v1/settings`로 `llm_pii_masking_enabled=false` 저장 요청을 `422`로 거부하며, 런타임에서도 4종 정형 패턴 가역 PII 마스킹을 항상 강제합니다.
 - **기본 데모 계정 자동 시드 차단**: `APP_ENV=production`에서는 기본 데모 계정(`staff@tradeflow.local`, `manager@tradeflow.local`)이 자동 생성되지 않습니다. 운영 초기 계정은 별도 프로비저닝 절차로 생성해야 합니다.
 
 ### 2. 주요 운영 플래그 기본값
@@ -237,3 +240,15 @@ docker compose --env-file .env.prod -f docker-compose.prod.yml exec backend \
 - [06. 운영·사용자 매뉴얼 (`docs/06_user_manual.md`)](docs/06_user_manual.md)
 - [07. 3~5분 면접·포트폴리오 9단계 시연 리허설 가이드 (`docs/07_demo_rehearsal_guide.md`)](docs/07_demo_rehearsal_guide.md)
 - [08. 최종 제출용 포트폴리오 요약서 및 이력서 키트 (`docs/08_portfolio_submission_kit.md`)](docs/08_portfolio_submission_kit.md)
+
+### 초기 설계서(`docs/01~04`) 대비 최종 구현 변경 요약
+
+`docs/01~04`는 초기 단계(STEP 1) 설계 기준서이며, 구현·실측 튜닝·보안 하드닝(STEP 7~10) 과정에서 반영된 최종 변경 사항은 아래와 같습니다.
+
+| 항목 | 초기 설계서 (`docs/01~04`) | 최종 구현 기준 | 변경 사유 |
+|---|---|---|---|
+| **DB 테이블 수** | 총 30개 (`tradeflow` 24 + `mock_erp` 6) | 총 **32개** (`tradeflow` **25** + `mock_erp` **7**) | S4 RAG 감사 로그(`rag_query_audit_logs`) 및 H3 재고 예약 멱등성(`erp_inventory_reservations`) 테이블 추가 |
+| **금지 Agent 도구 / 컨텍스트 가드** | 사람 전용 금지 작업 8개 명시 | 명시적 금지 도구 **11종** + `case_id` 미연결 시 범용 읽기 3종(`search_knowledge`, `search_customer`, `search_product`) 외 거래 건 전용/변경 도구 9종(`check_inventory` 등) `BLOCKED`(`CASE_CONTEXT_REQUIRED`) | 승인·반려·발주·ERP 연동·이메일 발송 등을 개별 금지 도구로 세분화하고 컨텍스트 누락 실행 차단 |
+| **RAG 유사도 임계값** | 잠정값 `0.65` (STEP 7 실측 튜닝 예정) | 실측 확정 **`0.70`** (+ `CLOSEST_DOCUMENT_MIN_SIMILARITY = 0.50`) | `scripts/tune_rag_threshold.py` Dev/Held-Out 실임베딩 평가로 마진 및 분리 간격 검증 |
+| **Backend Agent 모듈 경로** | `backend/app/services/agent/{runner,registry,tools}.py` | `backend/app/services/agent_service.py`, `backend/app/services/agent_tools.py` | 모듈형 모놀리스 내 서비스 계층 평탄화 및 테스트·유지보수 단순화 |
+| **보안·운영 하드닝 (S1–S5)** | 기본 JWT/RBAC 및 업로드 보안 중심 | S1–S5 정책 + `APP_ENV=production` Fail-Fast 및 PII 마스킹 `422` 강제 + `create_admin.py` + `docker-compose.prod.yml` | 외부 LLM 민감정보 보호, 기밀 문서 색인 차단, 운영 배포 안전성 강화 |

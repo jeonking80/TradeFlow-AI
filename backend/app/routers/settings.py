@@ -10,6 +10,8 @@ from fastapi import APIRouter, Depends
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.config import get_settings
+from app.core.errors import AppError
 from app.core.security import get_current_user, require_manager
 from app.db import get_db
 from app.models.master import User
@@ -71,7 +73,21 @@ def _build_settings_response(db: Session) -> SystemSettingsResponse:
         else:
             resolved[key] = str(raw_val)
 
+    if get_settings().app_env == "production":
+        resolved["llm_pii_masking_enabled"] = True
+
     return SystemSettingsResponse(**resolved)
+
+
+def _is_falsy_setting_value(value: Any) -> bool:
+    """Return True if a setting payload value attempts to disable a boolean flag."""
+    if isinstance(value, bool):
+        return not value
+    if isinstance(value, (int, float)):
+        return value == 0
+    if isinstance(value, str):
+        return value.strip().lower() in ("false", "0", "no", "off", "")
+    return not bool(value)
 
 
 @router.get("", response_model=SystemSettingsResponse)
@@ -90,6 +106,19 @@ def update_system_settings(
     db: Session = Depends(get_db),
 ) -> SystemSettingsResponse:
     """Partially update canonical system settings (MANAGER only)."""
+    if (
+        get_settings().app_env == "production"
+        and "llm_pii_masking_enabled" in payload.model_fields_set
+        and payload.llm_pii_masking_enabled is not None
+        and _is_falsy_setting_value(payload.llm_pii_masking_enabled)
+    ):
+        raise AppError(
+            "PII masking cannot be disabled in production environment.",
+            code="PRODUCTION_PII_MASKING_REQUIRED",
+            status_code=422,
+            details={"setting": "llm_pii_masking_enabled", "app_env": "production"},
+        )
+
     now = datetime.now(UTC)
     updated_any = False
 

@@ -258,3 +258,31 @@ class ErpPurchasePriceHistory(Base):
     source_po: Mapped[ErpPurchaseOrder | None] = relationship(
         back_populates="price_history_entries"
     )
+
+
+class ErpInventoryReservation(Base):
+    """mock_erp.erp_inventory_reservations — Idempotent inventory reservation ledger."""
+
+    __tablename__ = "erp_inventory_reservations"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('RESERVED', 'RELEASED')",
+            name="ck_erp_inventory_reservations_status",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigIntPK, primary_key=True, autoincrement=True)
+    idempotency_key: Mapped[str] = mapped_column(
+        String(64), nullable=False, unique=True, index=True
+    )
+    request_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    items_json: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="RESERVED", server_default="RESERVED"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    released_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )

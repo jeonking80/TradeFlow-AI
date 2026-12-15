@@ -1267,7 +1267,7 @@ def index_knowledge_pdf_bytes(
     page_count, extracted_chunks = extract_pdf_page_chunks(content)
 
     # S2: Mask PII in chunk texts before sending to external embedding API
-    if is_pii_masking_enabled(db):
+    if is_pii_masking_enabled(db, settings=cfg):
         doc_masker = PiiMasker()
         texts_to_embed = [doc_masker.mask_text(chunk.content) for chunk in extracted_chunks]
     else:
@@ -1415,7 +1415,9 @@ def search_knowledge_chunks(
 
     active_driver = _resolve_embedding_driver(embedding_driver, settings=cfg)
     query_to_embed = (
-        mask_pii(cleaned_query).masked_text if is_pii_masking_enabled(db) else cleaned_query
+        mask_pii(cleaned_query).masked_text
+        if is_pii_masking_enabled(db, settings=cfg)
+        else cleaned_query
     )
     raw_query_vecs = active_driver.embed_texts(
         [query_to_embed],
@@ -1607,7 +1609,9 @@ def query_knowledge(
     model_name = load_rag_llm_model(db, settings=cfg)
 
     # S2: Mask retrieved excerpts + user question before external LLM answer generation
-    qa_masker: PiiMasker | None = PiiMasker() if is_pii_masking_enabled(db) else None
+    qa_masker: PiiMasker | None = (
+        PiiMasker() if is_pii_masking_enabled(db, settings=cfg) else None
+    )
     if qa_masker is not None:
         question_for_llm = qa_masker.mask_text(cleaned_question)
         chunks_for_llm = [

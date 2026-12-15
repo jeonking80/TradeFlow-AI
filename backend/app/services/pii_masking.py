@@ -16,6 +16,7 @@ Security Hardening S2:
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -24,8 +25,10 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.models.operations import SystemSetting
+
+logger = logging.getLogger(__name__)
 
 # 1. Email addresses (handles trailing sentence periods and multi-part TLDs)
 _EMAIL_RE = re.compile(
@@ -342,12 +345,31 @@ def restore_pii_in_structure(obj: Any, token_map: Mapping[str, str]) -> Any:
     return obj
 
 
-def is_pii_masking_enabled(db: Session | None = None) -> bool:
-    """Resolve `llm_pii_masking_enabled` from `system_settings` with app config fallback."""
+def is_pii_masking_enabled(
+    db: Session | None = None,
+    *,
+    settings: Settings | None = None,
+) -> bool:
+    """Resolve `llm_pii_masking_enabled` from `system_settings` with fail-closed prod guard.
+
+    In `APP_ENV=production`, PII masking is ALWAYS enforced (`True`) regardless of
+    database or environment toggles. In non-production environments, any unexpected
+    database read failure fails closed (`True`) so raw PII is never leaked.
+    """
+    cfg = settings or get_settings()
+    if cfg.app_env == "production":
+        return True
     if db is not None:
-        row = db.execute(
-            select(SystemSetting).where(SystemSetting.key == "llm_pii_masking_enabled")
-        ).scalar_one_or_none()
+        try:
+            row = db.execute(
+                select(SystemSetting).where(SystemSetting.key == "llm_pii_masking_enabled")
+            ).scalar_one_or_none()
+        except Exception as exc:
+            logger.warning(
+                "Failed to read llm_pii_masking_enabled setting (%s); failing closed to True.",
+                type(exc).__name__,
+            )
+            return True
         if row is not None and row.value_json is not None:
             raw = row.value_json
             if isinstance(raw, bool):
@@ -359,4 +381,4 @@ def is_pii_masking_enabled(db: Session | None = None) -> bool:
                 if normalized in ("false", "0", "no", "off"):
                     return False
             return bool(raw)
-    return bool(get_settings().llm_pii_masking_enabled)
+    return bool(cfg.llm_pii_masking_enabled)

@@ -75,6 +75,7 @@ class InventoryReserveRequest(BaseModel):
 
 class InventoryReserveResponse(BaseModel):
     items: list[InventoryItem]
+    replayed: bool = False
 
 
 class SupplierItem(BaseModel):

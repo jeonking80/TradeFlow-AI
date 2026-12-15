@@ -83,7 +83,7 @@ TradeFlow AI는 해외 거래처의 견적 요청서(RFQ) 접수부터 재고 �
 시연이나 교육을 처음부터 깨끗한 상태로 다시 시작할 때는 아래 초기화 스크립트를 실행합니다.
 
 ```bash
-# 1. TradeFlow DB(25개 테이블) + 모의 ERP DB(6개 테이블) 및 문서 번호 시퀀스 일괄 초기화·재시드
+# 1. TradeFlow DB(25개 테이블) + 모의 ERP DB(7개 테이블, 총 32개 테이블) 및 문서 번호 시퀀스 일괄 초기화·재시드
 docker compose exec backend python /app/scripts/reset_demo.py
 ```
 

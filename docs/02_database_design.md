@@ -1,5 +1,9 @@
 # TradeFlow AI — 데이터베이스 설계서 (Database Design Specification)
 
+> [!NOTE]
+> 본 문서는 **초기 단계(STEP 1) 설계 기준서**입니다.
+> 최종 구현 기준 수치 및 모듈 경로(총 32개 테이블, 11종 금지 Agent 도구, RAG 임계값 `0.70`, `backend/app/services/agent_service.py`·`agent_tools.py`, S1–S5 보안 하드닝)는 [`README.md`](../README.md)의 **초기 설계서(`docs/01~04`) 대비 최종 구현 변경 요약**을 참고하세요.
+
 - **문서 번호**: `SPEC-02`
 - **버전**: `1.0.0` (STEP 1 확정본)
 - **작성일**: 2026-12-11

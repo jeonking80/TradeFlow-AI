@@ -874,7 +874,7 @@ def run_agent(
 
     pii_masker: PiiMasker | None = PiiMasker() if is_pii_masking_enabled(db) else None
 
-    tool_declarations = build_gemini_tool_declarations()
+    tool_declarations = build_gemini_tool_declarations(case_bound=(case is not None))
     snapshot = build_case_context_snapshot(
         db,
         case_id=case.id if case is not None else None,

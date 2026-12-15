@@ -947,6 +947,35 @@ def test_corrupt_pdf_and_xlsx_return_422_and_storage_containment_blocks_escape(
     assert analyze_escape.json()["code"] == "FORBIDDEN"
 
 
+def test_corrupt_pdf_cleanup_permission_error_still_returns_422(
+    doc_client: tuple[TestClient, FakeStructuredExtractor],
+    staff_token: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M9: Simulated Windows WinError 32 PermissionError on temp cleanup must not mask HTTP 422."""
+    tc, _ = doc_client
+    headers = {"Authorization": f"Bearer {staff_token}"}
+
+    unlink_attempts = 0
+
+    def _winerror_32_unlink(self: Path, missing_ok: bool = False) -> None:
+        nonlocal unlink_attempts
+        unlink_attempts += 1
+        raise PermissionError(13, "WinError 32: The process cannot access the file", str(self))
+
+    monkeypatch.setattr(Path, "unlink", _winerror_32_unlink)
+
+    corrupt_pdf = tc.post(
+        "/api/v1/documents/upload",
+        headers=headers,
+        files={"file": ("locked_corrupt.pdf", b"%PDF-1.4\ncorrupt-stream", "application/pdf")},
+        data={"document_type": "CUSTOMER_RFQ"},
+    )
+    assert corrupt_pdf.status_code == 422, corrupt_pdf.text
+    assert corrupt_pdf.json()["code"] == "UNSUPPORTED_FILE_TYPE"
+    assert unlink_attempts >= 1
+
+
 def test_review_preserves_cif_incoterms_and_surcharge_invariant_when_omitted(
     doc_client: tuple[TestClient, FakeStructuredExtractor],
     db_session: Session,

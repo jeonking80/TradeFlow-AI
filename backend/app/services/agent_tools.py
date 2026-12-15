@@ -108,6 +108,18 @@ logger = logging.getLogger(__name__)
 
 ALLOWED_AGENT_TOOLS_SET: frozenset[str] = frozenset(ALLOWED_AGENT_TOOLS)
 
+# Safe general read-only tools permitted when an agent run has no attached case_id (case_id=None).
+# All case-scoped or mutating tools (analyze_document, create_customer_draft, check_inventory,
+# request_supplier_quote, compare_supplier_quotes, calculate_price, create_quotation,
+# ask_user, draft_email) strictly require an explicitly bound case_id.
+UNATTACHED_ALLOWED_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "search_knowledge",
+        "search_customer",
+        "search_product",
+    }
+)
+
 FORBIDDEN_HUMAN_ONLY_TOOLS: frozenset[str] = frozenset(
     {
         "approve_customer",
@@ -2234,10 +2246,24 @@ assert set(TOOL_REGISTRY.keys()).isdisjoint(FORBIDDEN_HUMAN_ONLY_TOOLS), (
 )
 
 
-def build_gemini_tool_declarations() -> list[types.FunctionDeclaration]:
-    """Build Gemini FunctionDeclaration objects strictly for the 12 allowlisted tools."""
+assert UNATTACHED_ALLOWED_TOOL_NAMES.issubset(ALLOWED_AGENT_TOOLS_SET), (
+    "UNATTACHED_ALLOWED_TOOL_NAMES must be a subset of ALLOWED_AGENT_TOOLS!"
+)
+
+
+def build_gemini_tool_declarations(
+    *,
+    case_bound: bool = True,
+) -> list[types.FunctionDeclaration]:
+    """Build Gemini FunctionDeclaration objects for allowlisted tools.
+
+    When `case_bound=False` (unattached `case_id=None` runs), only general read-only
+    tools in `UNATTACHED_ALLOWED_TOOL_NAMES` are exposed to the model.
+    """
     declarations: list[types.FunctionDeclaration] = []
     for tool_name in ALLOWED_AGENT_TOOLS:
+        if not case_bound and tool_name not in UNATTACHED_ALLOWED_TOOL_NAMES:
+            continue
         spec = TOOL_REGISTRY[tool_name]
         declarations.append(
             types.FunctionDeclaration(
@@ -2446,6 +2472,23 @@ def execute_agent_tool(
             safe_args=safe_args,
             err_msg=err_msg,
             started=started,
+        )
+
+    # 1b. Unattached (case_id=None) runs may ONLY invoke safe general read-only tools
+    if ctx.agent_run.case_id is None and tool_name not in UNATTACHED_ALLOWED_TOOL_NAMES:
+        allowed_list = ", ".join(sorted(UNATTACHED_ALLOWED_TOOL_NAMES))
+        err_msg = (
+            f"Tool '{tool_name}' requires an explicitly attached case_id; "
+            f"unattached agent runs are restricted to general read-only tools ({allowed_list})."
+        )
+        return _record_blocked_tool_call(
+            ctx,
+            step_no=step_no,
+            tool_name=tool_name,
+            safe_args=safe_args,
+            err_msg=err_msg,
+            started=started,
+            code="CASE_CONTEXT_REQUIRED",
         )
 
     # 2. Cross-case ownership & scope enforcement before validation/handler execution

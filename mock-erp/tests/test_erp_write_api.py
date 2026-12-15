@@ -618,3 +618,112 @@ def test_mock_erp_seed_refuses_in_production_unless_explicitly_allowed(
         assert summary["products"] >= 1
     finally:
         get_settings.cache_clear()
+
+
+def test_inventory_reserve_and_release_idempotency_key_and_scoped_isolation(
+    client: TestClient,
+) -> None:
+    """H3: Inventory reserve/release with Idempotency-Key is idempotent, conflict-checked, and scoped."""
+    key_a = str(uuid.uuid5(uuid.NAMESPACE_URL, "tradeflow:inventory-reserve:CASE-2026-H3-A"))
+    key_b = str(uuid.uuid5(uuid.NAMESPACE_URL, "tradeflow:inventory-reserve:CASE-2026-H3-B"))
+    key_unknown = str(uuid.uuid5(uuid.NAMESPACE_URL, "tradeflow:inventory-reserve:CASE-2026-UNKNOWN"))
+
+    # 1. Invalid Idempotency-Key rejected with 422 INVALID_IDEMPOTENCY_KEY
+    for endpoint in ("/erp/v1/inventory/reserve", "/erp/v1/inventory/release"):
+        bad = client.post(
+            endpoint,
+            headers={**AUTH_HEADERS, "Idempotency-Key": "not-a-valid-uuid"},
+            json={"items": [{"part_number": "SG-300", "quantity": 5}]},
+        )
+        assert bad.status_code == 422, bad.text
+        assert bad.json()["code"] == "INVALID_IDEMPOTENCY_KEY"
+
+    # 2. First reservation for Case A (25 EA) succeeds -> reserved_qty = 25, replayed = False
+    res_a1 = client.post(
+        "/erp/v1/inventory/reserve",
+        headers={**AUTH_HEADERS, "Idempotency-Key": key_a},
+        json={"items": [{"part_number": "SG-300", "quantity": 25}]},
+    )
+    assert res_a1.status_code == 200, res_a1.text
+    body_a1 = res_a1.json()
+    assert body_a1["replayed"] is False
+    assert body_a1["items"][0]["reserved_qty"] == 25
+    assert body_a1["items"][0]["available_qty"] == 75
+
+    # 3. Duplicate retry with SAME Idempotency-Key & payload -> idempotent replay (NO double reserve!)
+    res_a2 = client.post(
+        "/erp/v1/inventory/reserve",
+        headers={**AUTH_HEADERS, "Idempotency-Key": key_a},
+        json={"items": [{"part_number": "SG-300", "quantity": 25}]},
+    )
+    assert res_a2.status_code == 200, res_a2.text
+    body_a2 = res_a2.json()
+    assert body_a2["replayed"] is True
+    assert body_a2["items"][0]["reserved_qty"] == 25
+    assert body_a2["items"][0]["available_qty"] == 75
+
+    # 4. Reusing SAME Idempotency-Key with DIFFERENT quantity -> 409 IDEMPOTENCY_KEY_CONFLICT
+    conflict = client.post(
+        "/erp/v1/inventory/reserve",
+        headers={**AUTH_HEADERS, "Idempotency-Key": key_a},
+        json={"items": [{"part_number": "SG-300", "quantity": 30}]},
+    )
+    assert conflict.status_code == 409, conflict.text
+    assert conflict.json()["code"] == "IDEMPOTENCY_KEY_CONFLICT"
+
+    # 5. Case B reserves 15 EA under key_b -> total reserved_qty = 40
+    res_b = client.post(
+        "/erp/v1/inventory/reserve",
+        headers={**AUTH_HEADERS, "Idempotency-Key": key_b},
+        json={"items": [{"part_number": "SG-300", "quantity": 15}]},
+    )
+    assert res_b.status_code == 200, res_b.text
+    assert res_b.json()["replayed"] is False
+    assert res_b.json()["items"][0]["reserved_qty"] == 40
+    assert res_b.json()["items"][0]["available_qty"] == 60
+
+    # 6. Scoped release for Case A releases ONLY Case A's 25 EA (even if caller passes inflated qty!)
+    rel_a1 = client.post(
+        "/erp/v1/inventory/release",
+        headers={**AUTH_HEADERS, "Idempotency-Key": key_a},
+        json={"items": [{"part_number": "SG-300", "quantity": 99}]},
+    )
+    assert rel_a1.status_code == 200, rel_a1.text
+    assert rel_a1.json()["replayed"] is False
+    assert rel_a1.json()["items"][0]["reserved_qty"] == 15
+    assert rel_a1.json()["items"][0]["available_qty"] == 85
+
+    # 7. Duplicate release retry for Case A is a no-op (protects Case B's 15 EA!)
+    rel_a2 = client.post(
+        "/erp/v1/inventory/release",
+        headers={**AUTH_HEADERS, "Idempotency-Key": key_a},
+        json={"items": [{"part_number": "SG-300", "quantity": 25}]},
+    )
+    assert rel_a2.status_code == 200, rel_a2.text
+    assert rel_a2.json()["replayed"] is True
+    assert rel_a2.json()["items"][0]["reserved_qty"] == 15
+    assert rel_a2.json()["items"][0]["available_qty"] == 85
+
+    # 8. Release with unknown Idempotency-Key never decrements other cases' reservations
+    rel_unknown = client.post(
+        "/erp/v1/inventory/release",
+        headers={**AUTH_HEADERS, "Idempotency-Key": key_unknown},
+        json={"items": [{"part_number": "SG-300", "quantity": 15}]},
+    )
+    assert rel_unknown.status_code == 200, rel_unknown.text
+    assert rel_unknown.json()["items"][0]["reserved_qty"] == 15
+    assert rel_unknown.json()["items"][0]["available_qty"] == 85
+
+    # 9. Re-reserving with an already-released Idempotency-Key returns 409
+    re_reserve = client.post(
+        "/erp/v1/inventory/reserve",
+        headers={**AUTH_HEADERS, "Idempotency-Key": key_a},
+        json={"items": [{"part_number": "SG-300", "quantity": 25}]},
+    )
+    assert re_reserve.status_code == 409, re_reserve.text
+    assert re_reserve.json()["code"] == "RESERVATION_ALREADY_RELEASED"
+    # Case B's 15 EA remains intact
+    inv_after = client.get("/erp/v1/inventory/SG-300", headers=AUTH_HEADERS).json()
+    assert inv_after["reserved_qty"] == 15
+    assert inv_after["available_qty"] == 85
+

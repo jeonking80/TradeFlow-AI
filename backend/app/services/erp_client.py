@@ -52,6 +52,104 @@ class ErpUpstreamError(AppError):
         )
 
 
+ErpClientError = ErpUpstreamError
+
+
+def _validate_register_po_response(
+    body: Any,
+    *,
+    expected_external_po_no: str | None = None,
+    http_status: int | None = None,
+    duration_ms: int | None = None,
+) -> tuple[str, int | None]:
+    """Validate mandatory fields on Mock ERP POST /purchase-orders 200/201 responses.
+
+    Ensures a malformed 200/201 response (missing `erp_po_no`, missing/invalid
+    `erp_po_id`/`id`, or mismatched `external_po_no`) raises `ERP_INVALID_RESPONSE`
+    (HTTP 502) and never marks a local PurchaseOrder as `ERP_SYNCED`.
+    """
+    if not isinstance(body, dict):
+        raise ErpUpstreamError(
+            "Mock ERP purchase order response body is not a JSON object.",
+            http_status=http_status,
+            upstream_code="ERP_INVALID_RESPONSE",
+            upstream_body=None,
+            duration_ms=duration_ms,
+        )
+
+    raw_erp_po_no = body.get("erp_po_no")
+    if not isinstance(raw_erp_po_no, str) or not raw_erp_po_no.strip():
+        raise ErpUpstreamError(
+            "Mock ERP purchase order response is missing a non-empty 'erp_po_no'.",
+            http_status=http_status,
+            upstream_code="ERP_INVALID_RESPONSE",
+            upstream_body=body,
+            duration_ms=duration_ms,
+        )
+    erp_po_no = raw_erp_po_no.strip()
+
+    raw_erp_po_id = body.get("erp_po_id") if "erp_po_id" in body else body.get("id")
+    parsed_erp_po_id: int
+    if isinstance(raw_erp_po_id, int) and not isinstance(raw_erp_po_id, bool) and raw_erp_po_id > 0:
+        parsed_erp_po_id = raw_erp_po_id
+    elif isinstance(raw_erp_po_id, str) and raw_erp_po_id.strip():
+        stripped_id = raw_erp_po_id.strip()
+        if stripped_id.isascii() and stripped_id.isdigit():
+            numeric_id = int(stripped_id)
+            if numeric_id <= 0:
+                raise ErpUpstreamError(
+                    "Mock ERP purchase order response contains a non-positive 'erp_po_id'.",
+                    http_status=http_status,
+                    upstream_code="ERP_INVALID_RESPONSE",
+                    upstream_body=body,
+                    duration_ms=duration_ms,
+                )
+            parsed_erp_po_id = numeric_id
+        else:
+            raise ErpUpstreamError(
+                "Mock ERP purchase order response contains a non-numeric 'erp_po_id'.",
+                http_status=http_status,
+                upstream_code="ERP_INVALID_RESPONSE",
+                upstream_body=body,
+                duration_ms=duration_ms,
+            )
+    else:
+        raise ErpUpstreamError(
+            "Mock ERP purchase order response is missing a valid 'erp_po_id'.",
+            http_status=http_status,
+            upstream_code="ERP_INVALID_RESPONSE",
+            upstream_body=body,
+            duration_ms=duration_ms,
+        )
+
+    if "external_po_no" in body and body["external_po_no"] is not None:
+        resp_ext = body["external_po_no"]
+        if not isinstance(resp_ext, str) or not resp_ext.strip():
+            raise ErpUpstreamError(
+                "Mock ERP purchase order response contains an invalid 'external_po_no'.",
+                http_status=http_status,
+                upstream_code="ERP_INVALID_RESPONSE",
+                upstream_body=body,
+                duration_ms=duration_ms,
+            )
+        if (
+            expected_external_po_no is not None
+            and resp_ext.strip() != str(expected_external_po_no).strip()
+        ):
+            raise ErpUpstreamError(
+                (
+                    f"Mock ERP returned mismatched external_po_no '{resp_ext.strip()}' "
+                    f"(expected '{str(expected_external_po_no).strip()}')."
+                ),
+                http_status=http_status,
+                upstream_code="ERP_INVALID_RESPONSE",
+                upstream_body=body,
+                duration_ms=duration_ms,
+            )
+
+    return erp_po_no, parsed_erp_po_id
+
+
 def _format_money_str(value: Decimal | int | str) -> str:
     quantized = Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
     return f"{quantized:.2f}"
@@ -426,11 +524,18 @@ class ErpClient:
         headers: dict[str, str] = {"Idempotency-Key": idempotency_key}
         if simulate_failure:
             headers["X-ERP-Simulate-Failure"] = simulate_failure
-        http_status, body, _ = self._request_write_json(
+        http_status, body, elapsed_ms = self._request_write_json(
             "POST",
             "/erp/v1/purchase-orders",
             json_body=payload,
             extra_headers=headers,
+        )
+        expected_ext = payload.get("external_po_no")
+        _validate_register_po_response(
+            body,
+            expected_external_po_no=str(expected_ext) if expected_ext is not None else None,
+            http_status=http_status,
+            duration_ms=elapsed_ms,
         )
         return http_status, body
 
@@ -443,21 +548,35 @@ class ErpClient:
         )
         return body
 
-    def reserve_inventory(self, items: list[dict[str, Any]]) -> dict[str, Any]:
+    def reserve_inventory(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
         """Reserve available inventory quantities in Mock ERP atomically."""
+        extra_headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
         _, body, _ = self._request_write_json(
             "POST",
             "/erp/v1/inventory/reserve",
             json_body={"items": items},
+            extra_headers=extra_headers,
         )
         return body
 
-    def release_inventory(self, items: list[dict[str, Any]]) -> dict[str, Any]:
+    def release_inventory(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
         """Release reserved inventory quantities in Mock ERP."""
+        extra_headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
         _, body, _ = self._request_write_json(
             "POST",
             "/erp/v1/inventory/release",
             json_body={"items": items},
+            extra_headers=extra_headers,
         )
         return body
 
@@ -547,6 +666,12 @@ def sync_purchase_order_to_erp(
             idempotency_key=str(po.idempotency_key),
         )
         duration_ms = int((time.perf_counter() - started) * 1000)
+        erp_po_no, parsed_erp_po_id = _validate_register_po_response(
+            resp_body,
+            expected_external_po_no=po.po_no,
+            http_status=http_status,
+            duration_ms=duration_ms,
+        )
     except (ErpUpstreamError, AppError) as exc:
         duration_ms = (
             exc.duration_ms
@@ -592,14 +717,12 @@ def sync_purchase_order_to_erp(
         }
         return po, False
 
-    erp_po_no = str(resp_body.get("erp_po_no") or "").strip() or po.erp_po_no
-    raw_erp_po_id = resp_body.get("erp_po_id")
     idempotent_replay = bool(resp_body.get("idempotent_replay", False))
 
     po.status = "ERP_SYNCED"
     po.erp_po_no = erp_po_no
-    if isinstance(raw_erp_po_id, int):
-        po.erp_po_id = raw_erp_po_id
+    if parsed_erp_po_id is not None:
+        po.erp_po_id = parsed_erp_po_id
     po.erp_synced_at = datetime.now(UTC)
     db.add(po)
 

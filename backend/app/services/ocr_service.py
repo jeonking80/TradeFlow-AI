@@ -453,7 +453,59 @@ def _extract_from_image(file_path: Path) -> OcrResult:
 
 def _extract_from_pdf(file_path: Path) -> OcrResult:
     try:
-        doc = pymupdf.open(file_path)
+        pdf_bytes = file_path.read_bytes()
+        with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
+            page_count = len(doc)
+            if page_count == 0:
+                return OcrResult(
+                    raw_text="",
+                    extraction_method="PYMUPDF",
+                    ocr_confidence=ZERO,
+                    low_confidence_tokens=[],
+                    page_count=0,
+                )
+
+            page_texts: list[str] = []
+            used_ocr = False
+            all_ocr_confs: list[Decimal] = []
+            all_low_tokens: list[dict[str, str]] = []
+            render_matrix = pymupdf.Matrix(300 / 72, 300 / 72)
+
+            for page in doc:
+                direct_text = (page.get_text("text") or "").strip()
+                meaningful_text = _WHITESPACE_RE.sub("", direct_text)
+                if len(meaningful_text) >= MIN_TEXT_PDF_MEANINGFUL_CHARS:
+                    page_texts.append(direct_text)
+                else:
+                    used_ocr = True
+                    pixmap = page.get_pixmap(matrix=render_matrix)
+                    with Image.open(io.BytesIO(pixmap.tobytes("png"))) as page_img:
+                        ocr_data = _run_tesseract_image_to_data(page_img.convert("RGB"))
+                    ocr_text, page_confs, page_low_tokens = _parse_ocr_data(ocr_data)
+                    if ocr_text:
+                        page_texts.append(ocr_text)
+                    elif direct_text:
+                        page_texts.append(direct_text)
+                    all_ocr_confs.extend(page_confs)
+                    all_low_tokens.extend(page_low_tokens)
+
+            combined_text = "\n\n".join(t for t in page_texts if t).strip()
+            if used_ocr:
+                return OcrResult(
+                    raw_text=combined_text,
+                    extraction_method="TESSERACT_OCR",
+                    ocr_confidence=_average_confidence(all_ocr_confs),
+                    low_confidence_tokens=all_low_tokens,
+                    page_count=page_count,
+                )
+
+            return OcrResult(
+                raw_text=combined_text,
+                extraction_method="PYMUPDF",
+                ocr_confidence=HUNDRED,
+                low_confidence_tokens=[],
+                page_count=page_count,
+            )
     except (pymupdf.FileDataError, RuntimeError, OSError) as exc:
         raise AppError(
             "Unable to parse uploaded PDF file.",
@@ -461,60 +513,6 @@ def _extract_from_pdf(file_path: Path) -> OcrResult:
             status_code=422,
             details={"filename": file_path.name},
         ) from exc
-    try:
-        page_count = len(doc)
-        if page_count == 0:
-            return OcrResult(
-                raw_text="",
-                extraction_method="PYMUPDF",
-                ocr_confidence=ZERO,
-                low_confidence_tokens=[],
-                page_count=0,
-            )
-
-        page_texts: list[str] = []
-        used_ocr = False
-        all_ocr_confs: list[Decimal] = []
-        all_low_tokens: list[dict[str, str]] = []
-        render_matrix = pymupdf.Matrix(300 / 72, 300 / 72)
-
-        for page in doc:
-            direct_text = (page.get_text("text") or "").strip()
-            meaningful_text = _WHITESPACE_RE.sub("", direct_text)
-            if len(meaningful_text) >= MIN_TEXT_PDF_MEANINGFUL_CHARS:
-                page_texts.append(direct_text)
-            else:
-                used_ocr = True
-                pixmap = page.get_pixmap(matrix=render_matrix)
-                with Image.open(io.BytesIO(pixmap.tobytes("png"))) as page_img:
-                    ocr_data = _run_tesseract_image_to_data(page_img.convert("RGB"))
-                ocr_text, page_confs, page_low_tokens = _parse_ocr_data(ocr_data)
-                if ocr_text:
-                    page_texts.append(ocr_text)
-                elif direct_text:
-                    page_texts.append(direct_text)
-                all_ocr_confs.extend(page_confs)
-                all_low_tokens.extend(page_low_tokens)
-
-        combined_text = "\n\n".join(t for t in page_texts if t).strip()
-        if used_ocr:
-            return OcrResult(
-                raw_text=combined_text,
-                extraction_method="TESSERACT_OCR",
-                ocr_confidence=_average_confidence(all_ocr_confs),
-                low_confidence_tokens=all_low_tokens,
-                page_count=page_count,
-            )
-
-        return OcrResult(
-            raw_text=combined_text,
-            extraction_method="PYMUPDF",
-            ocr_confidence=HUNDRED,
-            low_confidence_tokens=[],
-            page_count=page_count,
-        )
-    finally:
-        doc.close()
 
 
 def extract_text_from_file(

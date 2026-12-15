@@ -484,7 +484,10 @@ class GeminiStructuredExtractor:
     ) -> BaseModel:
         client = self._get_client()
         target_model = model_name or self._default_model
-        masker: PiiMasker | None = PiiMasker() if pii_masking_enabled else None
+        effective_masking = (
+            True if get_settings().app_env == "production" else pii_masking_enabled
+        )
+        masker: PiiMasker | None = PiiMasker() if effective_masking else None
         outbound_text = masker.mask_text(raw_text) if masker is not None else raw_text
         wrapped_doc = wrap_untrusted_document(outbound_text)
         user_prompt = (
@@ -801,7 +804,13 @@ class DocumentExtractionService:
         model_name = load_gemini_model_setting(db)
         threshold = load_ocr_confidence_threshold(db)
         masking_enabled = (
-            is_pii_masking_enabled(db) if pii_masking_enabled is None else pii_masking_enabled
+            True
+            if get_settings().app_env == "production"
+            else (
+                is_pii_masking_enabled(db)
+                if pii_masking_enabled is None
+                else pii_masking_enabled
+            )
         )
 
         extracted: CustomerRfqExtracted | SupplierQuoteExtracted

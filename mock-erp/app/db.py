@@ -42,7 +42,7 @@ def get_db() -> Generator[Session, None, None]:
 
 
 def init_db(target_engine: Engine | None = None) -> None:
-    """Initialize PostgreSQL sequence and all 6 mock_erp tables idempotently."""
+    """Initialize PostgreSQL sequence and all 7 mock_erp tables idempotently."""
     # Import models so metadata is fully populated before create_all.
     import app.models  # noqa: F401
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import time
+import uuid
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
@@ -1709,6 +1710,10 @@ def confirm_case_order(
             {"part_number": pn, "quantity": qty}
             for pn, qty in sorted(qty_by_part.items())
         ]
+        reservation_uuid = uuid.uuid5(
+            uuid.NAMESPACE_URL, f"tradeflow:inventory-reserve:{case.case_no}"
+        )
+        reservation_key = str(reservation_uuid)
         req_payload: dict[str, object] = {
             "action": "RESERVE",
             "case_no": case.case_no,
@@ -1716,7 +1721,10 @@ def confirm_case_order(
         }
         started = time.perf_counter()
         try:
-            reserve_resp = erp_client.reserve_inventory(reserve_items)
+            reserve_resp = erp_client.reserve_inventory(
+                reserve_items,
+                idempotency_key=reservation_key,
+            )
             duration_ms = int((time.perf_counter() - started) * 1000)
             db.add(
                 ErpSyncLog(
@@ -1724,6 +1732,7 @@ def confirm_case_order(
                     direction="PUSH",
                     entity_type="RFQ_CASE",
                     entity_id=case.id,
+                    idempotency_key=reservation_uuid,
                     request_payload=req_payload,
                     response_payload=reserve_resp,
                     http_status=200,
@@ -1764,6 +1773,7 @@ def confirm_case_order(
                     direction="PUSH",
                     entity_type="RFQ_CASE",
                     entity_id=case.id,
+                    idempotency_key=reservation_uuid,
                     request_payload=req_payload,
                     response_payload=resp_payload,
                     http_status=http_status,
@@ -1872,6 +1882,10 @@ def cancel_case(
                 {"part_number": pn, "quantity": qty}
                 for pn, qty in sorted(qty_by_part.items())
             ]
+            reservation_uuid = uuid.uuid5(
+                uuid.NAMESPACE_URL, f"tradeflow:inventory-reserve:{case.case_no}"
+            )
+            reservation_key = str(reservation_uuid)
             req_payload: dict[str, object] = {
                 "action": "RELEASE",
                 "case_no": case.case_no,
@@ -1879,7 +1893,10 @@ def cancel_case(
             }
             started = time.perf_counter()
             try:
-                release_resp = erp_client.release_inventory(release_items)
+                release_resp = erp_client.release_inventory(
+                    release_items,
+                    idempotency_key=reservation_key,
+                )
                 duration_ms = int((time.perf_counter() - started) * 1000)
                 db.add(
                     ErpSyncLog(
@@ -1887,6 +1904,7 @@ def cancel_case(
                         direction="PUSH",
                         entity_type="RFQ_CASE",
                         entity_id=case.id,
+                        idempotency_key=reservation_uuid,
                         request_payload=req_payload,
                         response_payload=release_resp,
                         http_status=200,
@@ -1897,30 +1915,39 @@ def cancel_case(
                         triggered_by=current_user.id,
                     )
                 )
-            except (ErpUpstreamError, AppError) as exc:
+            except (ErpUpstreamError, AppError, httpx.HTTPError) as exc:
                 duration_ms = (
                     exc.duration_ms
                     if isinstance(exc, ErpUpstreamError) and exc.duration_ms is not None
                     else int((time.perf_counter() - started) * 1000)
                 )
-                http_status = exc.http_status if isinstance(exc, ErpUpstreamError) else None
-                resp_payload = (
-                    exc.upstream_body
-                    if isinstance(exc, ErpUpstreamError) and isinstance(exc.upstream_body, dict)
-                    else None
-                )
+                if isinstance(exc, ErpUpstreamError):
+                    http_status: int | None = exc.http_status
+                    resp_payload = (
+                        exc.upstream_body if isinstance(exc.upstream_body, dict) else None
+                    )
+                    err_message = exc.message
+                elif isinstance(exc, AppError):
+                    http_status = None
+                    resp_payload = None
+                    err_message = exc.message
+                else:
+                    http_status = 504 if isinstance(exc, httpx.TimeoutException) else 503
+                    resp_payload = None
+                    err_message = str(exc) or type(exc).__name__
                 db.add(
                     ErpSyncLog(
                         sync_type="INVENTORY_CHECK",
                         direction="PUSH",
                         entity_type="RFQ_CASE",
                         entity_id=case.id,
+                        idempotency_key=reservation_uuid,
                         request_payload=req_payload,
                         response_payload=resp_payload,
                         http_status=http_status,
                         status="FAILED",
                         retry_count=0,
-                        error_message=exc.message,
+                        error_message=err_message,
                         duration_ms=duration_ms,
                         triggered_by=current_user.id,
                     )
@@ -1928,7 +1955,7 @@ def cancel_case(
                 logger.warning(
                     "ERP inventory release unavailable for cancelled case %s: %s",
                     case.case_no,
-                    exc.message,
+                    err_message,
                 )
 
     now_utc = datetime.now(UTC)

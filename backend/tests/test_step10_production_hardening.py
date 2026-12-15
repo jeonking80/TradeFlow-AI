@@ -350,3 +350,512 @@ def test_create_admin_user_creates_rejects_duplicate_and_updates_password(
     assert verify_password(rotated_pw, updated.password_hash) is True
     assert verify_password(initial_pw, updated.password_hash) is False
 
+
+# ---------------------------------------------------------------------------
+# H1 — Production PII Masking Fail-Closed Guard Tests
+# ---------------------------------------------------------------------------
+
+
+def _set_valid_prod_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("JWT_SECRET_KEY", STRONG_PROD_JWT)
+    monkeypatch.setenv("ERP_API_KEY", STRONG_PROD_ERP_KEY)
+    monkeypatch.setenv("TRADEFLOW_DB_URL", STRONG_PROD_DB_URL)
+    monkeypatch.setenv("ERP_SIMULATION_ENABLED", "false")
+    monkeypatch.setenv("CORS_ORIGINS", STRONG_PROD_CORS)
+    get_settings.cache_clear()
+
+
+def test_h1_production_settings_patch_rejects_disabling_pii_masking_with_422(
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PATCH /api/v1/settings rejecting llm_pii_masking_enabled=False in APP_ENV=production."""
+    from app.core.security import create_access_token
+
+    _set_valid_prod_env(monkeypatch)
+    app = create_app()
+
+    def _override_db() -> Generator[Session, None, None]:
+        yield db_session
+
+    app.dependency_overrides[get_db] = _override_db
+    manager = db_session.execute(
+        select(User).where(User.role == UserRole.MANAGER).limit(1)
+    ).scalar_one()
+    prod_mgr_token, _ = create_access_token(
+        user_id=manager.id,
+        email=manager.email,
+        role=manager.role,
+    )
+    mgr_headers = {"Authorization": f"Bearer {prod_mgr_token}"}
+
+    try:
+        with TestClient(app) as tc:
+            # Attempting to disable PII masking in production returns 422
+            bad_res = tc.patch(
+                "/api/v1/settings",
+                headers=mgr_headers,
+                json={"llm_pii_masking_enabled": False},
+            )
+            assert bad_res.status_code == 422, bad_res.text
+            assert bad_res.json()["code"] == "PRODUCTION_PII_MASKING_REQUIRED"
+
+            # Keeping it True still succeeds
+            ok_res = tc.patch(
+                "/api/v1/settings",
+                headers=mgr_headers,
+                json={"llm_pii_masking_enabled": True},
+            )
+            assert ok_res.status_code == 200, ok_res.text
+            assert ok_res.json()["llm_pii_masking_enabled"] is True
+    finally:
+        app.dependency_overrides.clear()
+        get_settings.cache_clear()
+
+
+def test_h1_production_pii_masking_enforced_across_all_llm_paths_even_when_db_false(
+    db_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even if DB system_settings row is forced False, APP_ENV=production masks all LLM paths."""
+    import httpx
+
+    from app.models.cases import RfqCase
+    from app.models.operations import KnowledgeChunk, KnowledgeDocument, SystemSetting
+    from app.services.agent_service import AgentLlmTurn, run_agent
+    from app.services.erp_client import ErpClient
+    from app.services.extraction_service import (
+        CustomerRfqExtracted,
+        CustomerRfqItemExtracted,
+        DocumentExtractionService,
+    )
+    from app.services.ocr_service import OcrResult
+    from app.services.pii_masking import is_pii_masking_enabled
+    from app.services.rag_service import _encode_embedding_for_db, query_knowledge
+    from tests.test_step6_agent import ScriptedAgentLlmDriver
+
+    # 1. Force DB row llm_pii_masking_enabled = False directly
+    setting_row = db_session.execute(
+        select(SystemSetting).where(SystemSetting.key == "llm_pii_masking_enabled")
+    ).scalar_one_or_none()
+    if setting_row is None:
+        setting_row = SystemSetting(
+            key="llm_pii_masking_enabled",
+            value_json=False,
+            description="Forced false for production test",
+        )
+    else:
+        setting_row.value_json = False
+    db_session.add(setting_row)
+    db_session.commit()
+
+    # 1b. Non-production DB read failure fails closed to True
+    class _BrokenSession:
+        def execute(self, *_args: object, **_kwargs: object) -> object:
+            raise RuntimeError("Simulated DB connection drop")
+
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("LLM_PII_MASKING_ENABLED", "false")
+    get_settings.cache_clear()
+    assert is_pii_masking_enabled(db_session) is False
+    assert is_pii_masking_enabled(_BrokenSession()) is True  # type: ignore[arg-type]
+
+    # 2. Switch to production with env flag also False -> MUST ALWAYS return True!
+    _set_valid_prod_env(monkeypatch)
+    monkeypatch.setenv("LLM_PII_MASKING_ENABLED", "false")
+    get_settings.cache_clear()
+
+    raw_email = "ceo@secretprod.example"
+    raw_phone = "+82-10-9999-8888"
+
+    try:
+        assert is_pii_masking_enabled(db_session) is True
+
+        # 2a. Extraction path receives masked [EMAIL_1] / [PHONE_1] with ZERO raw PII
+        captured_extract_texts: list[str] = []
+
+        class _CapturingExtractor:
+            def extract_customer_rfq(
+                self, raw_text: str, *, model_name: str | None = None
+            ) -> CustomerRfqExtracted:
+                captured_extract_texts.append(raw_text)
+                return CustomerRfqExtracted(
+                    customer_name="Secret Prod Marine",
+                    contact_email="[EMAIL_1]",
+                    incoterms="FOB Busan",
+                    items=[
+                        CustomerRfqItemExtracted(
+                            line_no=1,
+                            extracted_part_number="HP-200",
+                            raw_description="Hydraulic Pump HP-200",
+                            quantity=5,
+                            unit="EA",
+                        )
+                    ],
+                )
+
+            def extract_supplier_quote(
+                self, raw_text: str, *, model_name: str | None = None
+            ) -> object:
+                raise NotImplementedError
+
+        ext_svc = DocumentExtractionService(_CapturingExtractor())  # type: ignore[arg-type]
+        analysis = ext_svc.analyze(
+            document_type="CUSTOMER_RFQ",
+            ocr_result=OcrResult(
+                raw_text=f"Customer RFQ contact {raw_email}, Tel: {raw_phone}, Part HP-200 Qty 5",
+                extraction_method="PLAIN_TEXT",
+                ocr_confidence=100,
+            ),
+            db=db_session,
+        )
+        assert len(captured_extract_texts) == 1
+        assert raw_email not in captured_extract_texts[0]
+        assert raw_phone not in captured_extract_texts[0]
+        assert "[EMAIL_1]" in captured_extract_texts[0]
+        assert "[PHONE_1]" in captured_extract_texts[0]
+        assert analysis.extracted_data["contact_email"] == raw_email
+
+        # 2b. RAG embedding & QA LLM path receives masked [EMAIL_1] / [PHONE_1] with ZERO raw PII
+        vec = [0.0] * 768
+        vec[0] = 1.0
+        kdoc = KnowledgeDocument(
+            title="Prod Policy",
+            category="SALES_POLICY",
+            original_filename="prod_policy.pdf",
+            storage_path="/tmp/prod_policy.pdf",
+            file_sha256="p" * 64,
+            page_count=1,
+            chunk_count=1,
+            index_status="INDEXED",
+        )
+        db_session.add(kdoc)
+        db_session.flush()
+        db_session.add(
+            KnowledgeChunk(
+                knowledge_document_id=kdoc.id,
+                page_number=1,
+                chunk_index=0,
+                content=f"Export compliance officer contact: {raw_email} / {raw_phone}.",
+                token_count=12,
+                embedding=_encode_embedding_for_db(db_session, vec),
+                metadata_json={"document_name": "prod_policy.pdf", "page_number": 1},
+            )
+        )
+        db_session.commit()
+
+        captured_embed_inputs: list[str] = []
+        captured_qa_prompts: list[str] = []
+
+        class _CapturingEmbedDriver:
+            def embed_texts(
+                self,
+                texts: list[str],
+                *,
+                task_type: str = "RETRIEVAL_QUERY",
+                output_dimensionality: int = 768,
+                **_kwargs: object,
+            ) -> list[list[float]]:
+                captured_embed_inputs.extend(texts)
+                return [list(vec) for _ in texts]
+
+        class _CapturingQaDriver:
+            def generate_answer(
+                self,
+                *,
+                system_instruction: str,
+                prompt: str,
+                model_name: str,
+                timeout_seconds: float,
+            ) -> str:
+                captured_qa_prompts.append(prompt)
+                return "Contact [EMAIL_1] or [PHONE_1] per policy."
+
+        qa_res = query_knowledge(
+            db_session,
+            question=f"Who handles export compliance for {raw_email} ({raw_phone})?",
+            embedding_driver=_CapturingEmbedDriver(),  # type: ignore[arg-type]
+            rag_answer_driver=_CapturingQaDriver(),  # type: ignore[arg-type]
+        )
+        assert captured_embed_inputs
+        for emb_text in captured_embed_inputs:
+            assert raw_email not in emb_text
+            assert raw_phone not in emb_text
+            assert "[EMAIL_1]" in emb_text
+            assert "[PHONE_1]" in emb_text
+        assert len(captured_qa_prompts) == 1
+        assert raw_email not in captured_qa_prompts[0]
+        assert raw_phone not in captured_qa_prompts[0]
+        assert "[EMAIL_1]" in captured_qa_prompts[0]
+        assert "[PHONE_1]" in captured_qa_prompts[0]
+        assert raw_email in qa_res.answer
+        assert raw_phone in qa_res.answer
+
+        # 2c. Agent path receives masked [EMAIL_1] / [PHONE_1] with ZERO raw PII
+        case = RfqCase(
+            case_no="CASE-2026-PROD-H1",
+            raw_customer_name="Prod Masking Customer",
+            incoterms="FOB Busan",
+        )
+        db_session.add(case)
+        db_session.commit()
+        db_session.refresh(case)
+
+        agent_driver = ScriptedAgentLlmDriver(
+            turns=[
+                AgentLlmTurn(
+                    text="Confirmed contact [EMAIL_1] and [PHONE_1].",
+                    total_tokens=15,
+                )
+            ]
+        )
+        dummy_erp = ErpClient(
+            base_url="http://mock-erp.test:8001",
+            api_key=STRONG_PROD_ERP_KEY,
+            transport=httpx.MockTransport(lambda _req: httpx.Response(200, json={"items": []})),
+        )
+        run = run_agent(
+            db_session,
+            case_id=case.id,
+            user_prompt=f"Reach buyer at {raw_email} or {raw_phone}.",
+            trigger_source="USER_CHAT",
+            current_user=None,
+            erp_client=dummy_erp,
+            llm_driver=agent_driver,
+        )
+        outbound_agent_text = agent_driver.calls[0]["messages"][0]["text"]
+        assert raw_email not in outbound_agent_text
+        assert raw_phone not in outbound_agent_text
+        assert "[EMAIL_1]" in outbound_agent_text
+        assert "[PHONE_1]" in outbound_agent_text
+        assert run.summary_message is not None
+        assert raw_email in run.summary_message
+        assert raw_phone in run.summary_message
+    finally:
+        get_settings.cache_clear()
+
+
+# ---------------------------------------------------------------------------
+# H2 — Unattached (case_id=None) Agent Run Read-Only Tool Restriction Tests
+# ---------------------------------------------------------------------------
+
+
+def test_h2_unattached_agent_blocks_case_scoped_tools_and_allows_readonly_tools(
+    db_session: Session,
+) -> None:
+    """Unattached (case_id=None) runs block case-scoped tools with CASE_CONTEXT_REQUIRED."""
+    import httpx
+
+    from app.models.agent import AgentToolCall, EmailDraft, PendingClarification
+    from app.models.cases import Document, RfqCase, RfqCaseItem
+    from app.models.enums import DocumentType
+    from app.models.master import Customer, ProductCache
+    from app.models.procurement import SupplierRfq
+    from app.services.agent_service import (
+        AgentLlmTurn,
+        AgentToolCallRequest,
+        run_agent,
+    )
+    from app.services.agent_tools import (
+        UNATTACHED_ALLOWED_TOOL_NAMES,
+        build_gemini_tool_declarations,
+    )
+    from app.services.erp_client import ErpClient
+    from tests.test_step6_agent import ScriptedAgentLlmDriver
+
+    # 1. Verify Gemini tool declarations for unattached runs ONLY expose safe read-only tools
+    unattached_decls = build_gemini_tool_declarations(case_bound=False)
+    assert {d.name for d in unattached_decls} == set(UNATTACHED_ALLOWED_TOOL_NAMES)
+    assert set(UNATTACHED_ALLOWED_TOOL_NAMES) == {
+        "search_knowledge",
+        "search_customer",
+        "search_product",
+    }
+
+    # 2. Seed 2 synthetic cases with items + document
+    ocean = db_session.execute(
+        select(Customer).where(Customer.company_name == "Ocean Marine Engineering")
+    ).scalar_one()
+    sg300 = db_session.execute(
+        select(ProductCache).where(ProductCache.part_number == "SG-300")
+    ).scalar_one()
+
+    case1 = RfqCase(
+        case_no="CASE-2026-H2-001",
+        customer_id=ocean.id,
+        raw_customer_name=ocean.company_name,
+        incoterms="FOB Busan",
+    )
+    case2 = RfqCase(
+        case_no="CASE-2026-H2-002",
+        customer_id=ocean.id,
+        raw_customer_name=ocean.company_name,
+        incoterms="FOB Busan",
+    )
+    db_session.add_all([case1, case2])
+    db_session.flush()
+
+    item1 = RfqCaseItem(
+        case_id=case1.id,
+        line_no=1,
+        product_cache_id=sg300.id,
+        raw_part_number="SG-300",
+        raw_product_name="Shaft Seal Gasket SG-300",
+        quantity=5,
+        unit="EA",
+        fulfillment_source="PENDING",
+    )
+    item2 = RfqCaseItem(
+        case_id=case2.id,
+        line_no=1,
+        product_cache_id=sg300.id,
+        raw_part_number="SG-300",
+        raw_product_name="Shaft Seal Gasket SG-300",
+        quantity=8,
+        unit="EA",
+        fulfillment_source="PENDING",
+    )
+    doc1 = Document(
+        case_id=case1.id,
+        document_type=DocumentType.CUSTOMER_RFQ,
+        original_filename="h2_case1.pdf",
+        storage_path="/tmp/h2_case1.pdf",
+        mime_type="application/pdf",
+        file_size_bytes=256,
+        file_sha256="h" * 64,
+        extracted_json={"customer_name": "Ocean Marine Engineering"},
+    )
+    db_session.add_all([item1, item2, doc1])
+    db_session.commit()
+    db_session.refresh(case1)
+    db_session.refresh(case2)
+    db_session.refresh(item1)
+    db_session.refresh(item2)
+    db_session.refresh(doc1)
+
+    customers_before = db_session.query(Customer).count()
+    srfqs_before = db_session.query(SupplierRfq).count()
+    clars_before = db_session.query(PendingClarification).count()
+    drafts_before = db_session.query(EmailDraft).count()
+
+    def _erp_handler(req: httpx.Request) -> httpx.Response:
+        sg_item = {
+            "product_id": sg300.erp_product_id,
+            "part_number": "SG-300",
+            "on_hand_qty": 100,
+            "reserved_qty": 0,
+            "available_qty": 100,
+            "avg_purchase_price": "18.00",
+            "updated_at": "2026-12-14T00:00:00Z",
+        }
+        if req.url.path == "/erp/v1/inventory":
+            return httpx.Response(200, json={"items": [sg_item]})
+        if req.url.path == "/erp/v1/inventory/SG-300":
+            return httpx.Response(200, json=sg_item)
+        return httpx.Response(200, json={"items": []})
+
+    erp_client = ErpClient(
+        base_url="http://mock-erp.h2.test:8001",
+        api_key="test-h2-key",
+        transport=httpx.MockTransport(_erp_handler),
+    )
+
+    # 3. Unattached run (case_id=None): case-scoped/mutating tools BLOCKED, read-only tools SUCCEED
+    unattached_driver = ScriptedAgentLlmDriver(
+        turns=[
+            AgentLlmTurn(
+                tool_calls=[
+                    AgentToolCallRequest("check_inventory", {"case_id": case1.id}),
+                    AgentToolCallRequest("request_supplier_quote", {"case_id": case1.id}),
+                    AgentToolCallRequest("analyze_document", {"document_id": doc1.id}),
+                    AgentToolCallRequest("calculate_price", {"case_id": case1.id}),
+                    AgentToolCallRequest("create_customer_draft", {"company_name": "Rogue Buyer"}),
+                    AgentToolCallRequest("search_knowledge", {"query": "HP-200"}),
+                    AgentToolCallRequest("search_product", {"query": "SG-300"}),
+                    AgentToolCallRequest("search_customer", {"query": "Ocean"}),
+                ],
+                total_tokens=40,
+            ),
+            AgentLlmTurn(text="Completed unattached read-only lookup.", total_tokens=15),
+        ]
+    )
+    unattached_run = run_agent(
+        db_session,
+        case_id=None,
+        user_prompt="Look up SG-300 and Ocean Marine policy.",
+        trigger_source="USER_CHAT",
+        current_user=None,
+        erp_client=erp_client,
+        llm_driver=unattached_driver,
+    )
+    assert unattached_run.run_status == "COMPLETED"
+    unattached_calls = list(
+        db_session.execute(
+            select(AgentToolCall)
+            .where(AgentToolCall.agent_run_id == unattached_run.id)
+            .order_by(AgentToolCall.step_no.asc())
+        ).scalars()
+    )
+    assert len(unattached_calls) == 8
+
+    # First 5 (case-scoped/mutating) MUST be BLOCKED with CASE_CONTEXT_REQUIRED
+    for blocked_tc in unattached_calls[:5]:
+        assert blocked_tc.status == "BLOCKED", blocked_tc.tool_name
+        assert blocked_tc.output_result_json is not None
+        assert blocked_tc.output_result_json["blocked"] is True
+        assert blocked_tc.output_result_json["code"] == "CASE_CONTEXT_REQUIRED"
+
+    # Last 3 (general read-only) MUST succeed cleanly
+    for ok_tc in unattached_calls[5:]:
+        assert ok_tc.status == "SUCCESS", (ok_tc.tool_name, ok_tc.error_message)
+
+    # Zero mutations performed by blocked calls
+    db_session.refresh(item1)
+    assert item1.fulfillment_source == "PENDING"
+    assert db_session.query(Customer).count() == customers_before
+    assert db_session.query(SupplierRfq).count() == srfqs_before
+    assert db_session.query(PendingClarification).count() == clars_before
+    assert db_session.query(EmailDraft).count() == drafts_before
+
+    # 4. Attached run (case_id=case1.id): case1 succeeds while case2 remains BLOCKED
+    attached_driver = ScriptedAgentLlmDriver(
+        turns=[
+            AgentLlmTurn(
+                tool_calls=[
+                    AgentToolCallRequest("check_inventory", {"case_id": case1.id}),
+                    AgentToolCallRequest("check_inventory", {"case_id": case2.id}),
+                ],
+                total_tokens=30,
+            ),
+            AgentLlmTurn(text="Checked attached case only.", total_tokens=10),
+        ]
+    )
+    attached_run = run_agent(
+        db_session,
+        case_id=case1.id,
+        user_prompt="Check inventory for attached case.",
+        trigger_source="USER_CHAT",
+        current_user=None,
+        erp_client=erp_client,
+        llm_driver=attached_driver,
+    )
+    attached_calls = list(
+        db_session.execute(
+            select(AgentToolCall)
+            .where(AgentToolCall.agent_run_id == attached_run.id)
+            .order_by(AgentToolCall.step_no.asc())
+        ).scalars()
+    )
+    assert len(attached_calls) == 2
+    assert attached_calls[0].status == "SUCCESS"
+    assert attached_calls[1].status == "BLOCKED"
+    assert attached_calls[1].output_result_json is not None
+    assert attached_calls[1].output_result_json["code"] == "CROSS_CASE_ACCESS_BLOCKED"
+
+    db_session.refresh(item1)
+    db_session.refresh(item2)
+    assert item1.fulfillment_source == "INVENTORY"
+    assert item2.fulfillment_source == "PENDING"
+
+

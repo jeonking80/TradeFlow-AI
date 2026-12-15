@@ -63,6 +63,9 @@ class StatefulMockErpHarness:
         self.price_post_call_count: int = 0
         self.fault_rules: dict[str, dict[str, Any]] = {}
         self.recorded_idempotency_keys: list[str] = []
+        self.recorded_reserve_keys: list[str | None] = []
+        self.recorded_release_keys: list[str | None] = []
+        self.malformed_po_201_body: dict[str, Any] | None = None
         self.offline_inventory_reserve: bool = False
         self.reserve_503_once: bool = False
         self.offline_purchase_prices: bool = False
@@ -174,6 +177,8 @@ class StatefulMockErpHarness:
             parsed_uuid = uuid.UUID(raw_key)
             assert str(parsed_uuid) == raw_key.lower()
             self.recorded_idempotency_keys.append(raw_key)
+            if self.malformed_po_201_body is not None:
+                return httpx.Response(201, json=self.malformed_po_201_body)
 
             body = json.loads(request.content.decode("utf-8"))
             req_hash = self._payload_hash(body)
@@ -303,6 +308,7 @@ class StatefulMockErpHarness:
                         "message": "Simulated Mock ERP 503 on inventory reserve.",
                     },
                 )
+            self.recorded_reserve_keys.append(request.headers.get("Idempotency-Key"))
             body = json.loads(request.content.decode("utf-8"))
             items = body.get("items", [])
             for entry in items:
@@ -338,6 +344,7 @@ class StatefulMockErpHarness:
         if method == "POST" and path == "/erp/v1/inventory/release":
             if self.offline_inventory_reserve:
                 raise httpx.ConnectError("Simulated Mock ERP connection refused")
+            self.recorded_release_keys.append(request.headers.get("Idempotency-Key"))
             body = json.loads(request.content.decode("utf-8"))
             updated = []
             for entry in body.get("items", []):
@@ -1072,3 +1079,119 @@ def test_simulate_failure_supports_inventory_reserve_and_rejects_unsupported_end
     assert ok_ord.status_code == 200, ok_ord.text
     assert ok_ord.json()["status"] == "ORDERED"
     assert harness.inventory["SG-300"]["reserved_qty"] == 10
+
+
+def test_h3_confirm_order_and_cancel_send_same_deterministic_inventory_idempotency_key(
+    step8_env: tuple[TestClient, StatefulMockErpHarness],
+    db_session: Session,
+    staff_token: str,
+) -> None:
+    """H3: confirm-order and cancel forward identical deterministic UUIDv5 Idempotency-Key."""
+    tc, harness = step8_env
+    headers = {"Authorization": f"Bearer {staff_token}"}
+    customer = (
+        db_session.query(Customer)
+        .filter(Customer.company_name == "Ocean Marine Engineering")
+        .one()
+    )
+
+    c = tc.post(
+        "/api/v1/cases",
+        headers=headers,
+        json={
+            "customer_id": customer.id,
+            "incoterms": "FOB Busan",
+            "port_of_discharge": "Singapore",
+            "items": [{"raw_part_number": "SG-300", "quantity": 12}],
+        },
+    )
+    assert c.status_code == 201
+    case_id = c.json()["id"]
+    case_no = c.json()["case_no"]
+    expected_key = str(uuid.uuid5(uuid.NAMESPACE_URL, f"tradeflow:inventory-reserve:{case_no}"))
+
+    assert tc.post(f"/api/v1/cases/{case_id}/check-inventory", headers=headers).status_code == 200
+    quo = tc.post("/api/v1/quotations", headers=headers, json={"case_id": case_id})
+    assert quo.status_code == 201
+    assert (
+        tc.post(f"/api/v1/quotations/{quo.json()['id']}/approve", headers=headers, json={})
+        .status_code
+        == 200
+    )
+
+    ord_res = tc.post(f"/api/v1/cases/{case_id}/confirm-order", headers=headers)
+    assert ord_res.status_code == 200, ord_res.text
+    assert harness.recorded_reserve_keys[-1] == expected_key
+
+    cancel_res = tc.post(
+        f"/api/v1/cases/{case_id}/cancel",
+        headers=headers,
+        json={"cancel_reason": "Testing scoped release key"},
+    )
+    assert cancel_res.status_code == 200, cancel_res.text
+    assert harness.recorded_release_keys[-1] == expected_key
+
+
+def test_m5_malformed_201_po_response_fails_sync_and_never_marks_erp_synced(
+    step8_env: tuple[TestClient, StatefulMockErpHarness],
+    db_session: Session,
+    staff_token: str,
+) -> None:
+    """M5: Malformed ERP 201 PO response (missing erp_po_no / mismatched external_po_no) fails."""
+    from app.services.erp_client import ErpUpstreamError
+
+    tc, harness = step8_env
+    headers = {"Authorization": f"Bearer {staff_token}"}
+
+    # 1. Direct register_purchase_order checks mandatory fields -> 502 ERP_INVALID_RESPONSE
+    client = harness.build_client()
+    base_payload = {
+        "external_po_no": "PO-2026-M5-001",
+        "erp_supplier_code": "SUP-001",
+        "currency": "USD",
+        "total_amount": "200.00",
+        "items": [{"part_number": "HP-200", "quantity": 1, "unit_cost": "200.00"}],
+    }
+    for bad_body in (
+        {"erp_po_id": 10},  # missing erp_po_no
+        {"erp_po_no": "   ", "erp_po_id": 10},  # blank erp_po_no
+        {"erp_po_no": "ERP-PO-2026-9999"},  # missing erp_po_id / id
+        {"erp_po_no": "ERP-PO-2026-9999", "erp_po_id": "abc"},  # non-numeric string
+        {"erp_po_no": "ERP-PO-2026-9999", "erp_po_id": "-1"},  # negative numeric string
+        {"erp_po_no": "ERP-PO-2026-9999", "erp_po_id": True},  # boolean
+        {"erp_po_no": "ERP-PO-2026-9999", "erp_po_id": 0},  # zero int
+        {"erp_po_no": "ERP-PO-2026-9999", "erp_po_id": "0"},  # zero string
+        {"erp_po_no": "ERP-PO-2026-9999", "erp_po_id": "²"},  # non-ASCII unicode digit
+        {
+            "erp_po_no": "ERP-PO-2026-9999",
+            "erp_po_id": 10,
+            "external_po_no": "PO-2026-WRONG",
+        },  # mismatched external_po_no
+    ):
+        harness.malformed_po_201_body = bad_body
+        with pytest.raises(ErpUpstreamError) as exc_info:
+            client.register_purchase_order(base_payload, idempotency_key=str(uuid.uuid4()))
+        assert exc_info.value.code == "ERP_INVALID_RESPONSE"
+        assert exc_info.value.status_code == 502
+
+    # 2. Full POST /api/v1/purchase-orders with missing erp_po_no -> ERP_SYNC_FAILED + FAILED log
+    harness.malformed_po_201_body = {"erp_po_id": 77}
+    case_id = _create_ordered_procurement_case(tc, db_session, headers)
+    po_res = tc.post("/api/v1/purchase-orders", headers=headers, json={"case_id": case_id})
+    assert po_res.status_code == 201, po_res.text
+    po_body = po_res.json()
+    assert po_body["status"] == "ERP_SYNC_FAILED"
+    assert po_body["erp_po_no"] is None
+    assert po_body["purchase_price_recorded_to_erp"] is False
+    assert len(harness.purchase_prices) == 0
+
+    failed_log = db_session.execute(
+        select(ErpSyncLog).where(
+            ErpSyncLog.sync_type == "PO_REGISTER",
+            ErpSyncLog.entity_id == po_body["id"],
+        )
+    ).scalar_one()
+    assert failed_log.status == "FAILED"
+    assert failed_log.error_message is not None
+    assert "erp_po_no" in failed_log.error_message
+
