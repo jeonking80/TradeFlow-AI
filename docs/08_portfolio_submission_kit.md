@@ -163,12 +163,12 @@ B2B 제조·부품 수출 영업 현장에서는 해외 고객의 비정형 영�
 
 ### 4.4 9단계 전체 라이브 시연 영상 및 제출 체크리스트
 
-- **시연 영상 (3분 50초 · 1440×900 · 한국어 AI 내레이션 & 자막)**: [TradeFlow_AI_Demo_9Steps.mp4 (Google Drive 공개 링크)](https://drive.google.com/file/d/1AE4ENLVjhU9wE1WrPfcELbJ_vzBJ5BKd/view?usp=sharing)
+- **시연 영상 (2분 59초 · 1920×1080 · 한국어 AI 해설 & 자막)**: [TradeFlow_AI_시연영상.mp4 (Google Drive 공개 링크)](https://drive.google.com/file/d/1mzi9GklYZ433kotFdPNf3qRVenlJAI4m/view?usp=drivesdk)
 
 제출용 최종 점검 현황:
 
 - [x] **1. 시연 환경 초기화 및 5종 사내 규정 실색인 검증 완료**
 - [x] **2. 담당자(`STAFF`) · 부서장(`MANAGER`) 권한 전환 및 RBAC 예외 승인 시연 완료**
-- [x] **3. 9단계 전체 라이브 시연 영상 제작 완료 (`TradeFlow_AI_Demo_9Steps.mp4`, 3분 50초, 한국어 AI 내레이션 + 자막)**
+- [x] **3. 시연 영상 제작 완료 (`TradeFlow_AI_시연영상.mp4`, 2분 59초, 한국어 AI 해설 + 자막)**
 - [x] **4. Google Drive 공개 링크 전환 및 [`README.md`](../README.md) 상단 시연 영상 링크 연결 완료**
 - [x] **5. 최종 보안 점검 완료 (`scripts/scan_git_secrets.py` 정의 6종 자격증명 규칙 탐지 `0건`)**
